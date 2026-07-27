@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
-  navigate, visibleRange, weekDays, monthGrid, blockPosition, localHHmm,
+  navigate, visibleRange, weekDays, monthGrid, blockPosition, localHHmm, defaultCalendarView,
 } from './calendar-utils';
 
 describe('navigate', () => {
@@ -80,5 +80,16 @@ describe('blockPosition', () => {
 describe('localHHmm', () => {
   it('formats a UTC instant as Bogota HH:mm', () => {
     expect(localHHmm('2026-06-01T14:00:00.000Z')).toBe('09:00');
+  });
+});
+
+describe('defaultCalendarView', () => {
+  it('returns day view below the md breakpoint (768px)', () => {
+    expect(defaultCalendarView(375)).toBe('day');
+    expect(defaultCalendarView(767)).toBe('day');
+  });
+  it('returns week view at or above the md breakpoint', () => {
+    expect(defaultCalendarView(768)).toBe('week');
+    expect(defaultCalendarView(1280)).toBe('week');
   });
 });

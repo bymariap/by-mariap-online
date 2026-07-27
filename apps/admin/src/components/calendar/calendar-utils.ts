@@ -7,6 +7,10 @@ import {
 export const BOGOTA = 'America/Bogota';
 export type CalendarView = 'month' | 'week' | 'day';
 
+export function defaultCalendarView(width: number): CalendarView {
+  return width < 768 ? 'day' : 'week';
+}
+
 const WEEK = { weekStartsOn: 1 as const }; // Monday
 const ymd = (d: Date) => format(d, 'yyyy-MM-dd');
 

@@ -2,14 +2,14 @@ import { type ReactNode } from 'react';
 import { format } from 'date-fns';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
-import { navigate, visibleRange, type CalendarView } from './calendar-utils';
+import { navigate, visibleRange, defaultCalendarView, type CalendarView } from './calendar-utils';
 import { DayView, type CalendarBlock, type CalendarColumn } from './day-view';
 import { WeekView } from './week-view';
 import { MonthView } from './month-view';
 
 export type { CalendarBlock, CalendarColumn } from './day-view';
 export type { CalendarView } from './calendar-utils';
-export { visibleRange };
+export { visibleRange, defaultCalendarView };
 
 interface CalendarProps {
   view: CalendarView;

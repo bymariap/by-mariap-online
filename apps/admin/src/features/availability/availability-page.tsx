@@ -8,7 +8,7 @@ import { specialistsApi } from "@/features/specialists/api";
 import { useMe } from "@/features/auth/use-me";
 import { Button } from "@/components/ui/button";
 import { Select } from "@/components/ui/select";
-import { Calendar, type CalendarBlock, type CalendarView, visibleRange } from "@/components/calendar/calendar";
+import { Calendar, type CalendarBlock, type CalendarView, visibleRange, defaultCalendarView } from "@/components/calendar/calendar";
 
 // Availability windows store local Bogota minutes on a local date. Build the
 // UTC ISO instants the Calendar expects: local Bogota is UTC-5 (no DST).
@@ -37,7 +37,9 @@ export function AvailabilityPage() {
   const qc = useQueryClient();
   const isAdmin = me.data?.role.name === "admin";
 
-  const [view, setView] = useState<CalendarView>("week");
+  const [view, setView] = useState<CalendarView>(() =>
+    defaultCalendarView(window.innerWidth),
+  );
   const [date, setDate] = useState(new Date());
   const [selectedSpecialist, setSelectedSpecialist] = useState<string>("");
   const [dialogOpen, setDialogOpen] = useState(false);
