@@ -5,7 +5,9 @@ export const Table = ({
   className,
   ...p
 }: HTMLAttributes<HTMLTableElement>) => (
-  <table className={cn("w-full text-sm", className)} {...p} />
+  <div className="w-full overflow-x-auto">
+    <table className={cn("w-full text-sm", className)} {...p} />
+  </div>
 );
 export const THead = ({
   className,
