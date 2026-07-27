@@ -129,7 +129,7 @@ export function AppShell() {
           </Button>
         </div>
       </aside>
-      <main className="p-6">
+      <main className="p-6 min-w-0">
         <Outlet />
       </main>
     </div>
