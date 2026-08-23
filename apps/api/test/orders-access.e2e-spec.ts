@@ -80,6 +80,9 @@ describe("Order buyer access E2E", () => {
     await agent.post(`/store/payments/intent/${reference}`).expect(201);
     await request(app.getHttpServer()).get(`/store/orders/${reference}`).expect(404);
     await request(app.getHttpServer())
+      .post(`/store/payments/intent/${reference}`)
+      .expect(404);
+    await request(app.getHttpServer())
       .get(`/store/orders/${reference}`)
       .set("Cookie", "guest_token=another-guest")
       .expect(404);

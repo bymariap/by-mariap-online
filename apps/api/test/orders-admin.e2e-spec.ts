@@ -75,9 +75,12 @@ describe("Order admin authorization and state ownership E2E", () => {
     const order = await createOrder("pending", { marker: "not-for-http" });
     const reader = request.agent(app.getHttpServer());
     await login(reader, readerEmail);
-    await reader.get("/admin/orders").expect(200);
+    const list = await reader.get("/admin/orders").expect(200);
+    expect(JSON.stringify(list.body)).not.toContain("rawPayload");
+    expect(JSON.stringify(list.body)).not.toContain("not-for-http");
     const readerDetail = await reader.get(`/admin/orders/${order.id}`).expect(200);
     expect(readerDetail.body.payment).not.toHaveProperty("rawPayload");
+    expect(JSON.stringify(readerDetail.body)).not.toContain("rawPayload");
     expect(JSON.stringify(readerDetail.body)).not.toContain("not-for-http");
 
     const wildcard = request.agent(app.getHttpServer());
