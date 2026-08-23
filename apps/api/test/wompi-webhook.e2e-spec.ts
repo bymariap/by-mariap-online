@@ -47,9 +47,9 @@ describe("Wompi webhook E2E", () => {
   }, 180_000);
 
   afterAll(async () => {
-    await prisma.$disconnect();
-    await app.close();
-    await stopDb();
+    await prisma?.$disconnect();
+    await app?.close();
+    await stopDb?.();
   });
 
   it("full flow: add to cart → create order → webhook APPROVED → stock decremented", async () => {
@@ -88,7 +88,7 @@ describe("Wompi webhook E2E", () => {
     const reference: string = orderRes.body.reference;
 
     // 3. Get intent (sanity)
-    await agent.get(`/store/payments/intent/${reference}`).expect(200);
+    await agent.post(`/store/payments/intent/${reference}`).expect(201);
 
     // 4. Send signed webhook
     const timestamp = Math.floor(Date.now() / 1000);
