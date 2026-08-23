@@ -1,6 +1,6 @@
 import { FormEvent, useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Link, useSearchParams } from "react-router-dom";
+import { Link, useLocation, useSearchParams } from "react-router-dom";
 import type { OrderListItemDTO, OrderStatus, PaymentStatus } from "@bymariap/types";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -101,10 +101,12 @@ function PaymentState({ item }: { item: OrderListItemDTO }) {
 }
 
 function DetailLink({ item }: { item: OrderListItemDTO }) {
+  const location = useLocation();
   return (
     <Link
       className="inline-flex min-h-11 items-center rounded-md px-3 text-sm font-medium underline underline-offset-4 hover:bg-muted focus:outline-none focus:ring-2 focus:ring-primary/30"
       to={`/pedidos/${item.id}`}
+      state={{ backTo: `${location.pathname}${location.search}` }}
       aria-label={`Ver detalle de ${item.reference}`}
     >
       Ver detalle
