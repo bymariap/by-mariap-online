@@ -1,25 +1,23 @@
 import {
   BadRequestException,
   Injectable,
-  NotFoundException,
   UnauthorizedException,
 } from "@nestjs/common";
 import { PrismaService } from "../../prisma/prisma.service";
 import { WompiClient } from "./wompi.client";
 import { computeEventSignature } from "./wompi.crypto";
+import { OrderBuyer, OrdersService } from "../orders/orders.service";
 
 @Injectable()
 export class PaymentsService {
   constructor(
     private prisma: PrismaService,
     private wompi: WompiClient,
+    private orders: OrdersService,
   ) {}
 
-  async createIntent(orderReference: string) {
-    const order = await this.prisma.order.findUnique({
-      where: { reference: orderReference },
-    });
-    if (!order) throw new NotFoundException();
+  async createIntent(orderReference: string, buyer: OrderBuyer) {
+    const order = await this.orders.findByReference(orderReference, buyer);
     if (order.status !== "pending") {
       throw new BadRequestException("Order not pending");
     }

@@ -49,13 +49,22 @@ export class OrdersController {
 
   @Public()
   @Get("store/orders/:reference")
-  byReference(@Param("reference") reference: string) {
-    return this.svc.findByReference(reference);
+  byReference(@Param("reference") reference: string, @Req() req: Request) {
+    const user = (req as any).user as AuthUser | undefined;
+    return this.svc.findByReference(reference, {
+      userId: user?.id,
+      guestToken: readGuestToken(req),
+    });
   }
 
   @Get("me/orders")
   myOrders(@CurrentUser() user: AuthUser) {
     return this.svc.listForUser(user.id);
+  }
+
+  @Get("me/orders/:id")
+  myOrder(@Param("id") id: string, @CurrentUser() user: AuthUser) {
+    return this.svc.findMineById(id, user.id);
   }
 
   @Get("admin/orders")

@@ -8,10 +8,12 @@ import { PrismaService } from "../../prisma/prisma.service";
 import { WompiClient } from "./wompi.client";
 import { PaymentsService } from "./payments.service";
 import { computeEventSignature } from "./wompi.crypto";
+import { OrdersService } from "../orders/orders.service";
 
 const prisma = mockDeep<PrismaService>();
 const wompi = mockDeep<WompiClient>();
-const svc = new PaymentsService(prisma, wompi);
+const orders = mockDeep<OrdersService>();
+const svc = new PaymentsService(prisma, wompi, orders);
 
 function makeEvent(
   status: string,
@@ -53,15 +55,16 @@ describe("PaymentsService.createIntent", () => {
   beforeEach(() => {
     mockReset(prisma);
     mockReset(wompi);
+    mockReset(orders);
   });
 
-  it("returns intent data for a pending order", async () => {
-    (prisma.order as any).findUnique.mockResolvedValueOnce({
+  it("returns intent data for an owned pending order", async () => {
+    orders.findByReference.mockResolvedValueOnce({
       id: "o1",
       reference: "BMR-1",
       status: "pending",
       total: 100000,
-    });
+    } as any);
     wompi.buildIntent.mockReturnValueOnce({
       reference: "BMR-1",
       amountInCents: 10000000,
@@ -69,8 +72,11 @@ describe("PaymentsService.createIntent", () => {
       publicKey: "pk",
       integritySignature: "sig",
     });
-    const out = await svc.createIntent("BMR-1");
+    const out = await svc.createIntent("BMR-1", { userId: "u1" });
     expect(out.amountInCents).toBe(10000000);
+    expect(orders.findByReference).toHaveBeenCalledWith("BMR-1", {
+      userId: "u1",
+    });
     expect(wompi.buildIntent).toHaveBeenCalledWith({
       reference: "BMR-1",
       amountInCents: 10000000,
@@ -78,21 +84,46 @@ describe("PaymentsService.createIntent", () => {
   });
 
   it("rejects intent for non-pending order", async () => {
-    (prisma.order as any).findUnique.mockResolvedValueOnce({
+    orders.findByReference.mockResolvedValueOnce({
       id: "o1",
       reference: "BMR-1",
       status: "paid",
       total: 100000,
-    });
-    await expect(svc.createIntent("BMR-1")).rejects.toBeInstanceOf(
-      BadRequestException,
-    );
+    } as any);
+    await expect(
+      svc.createIntent("BMR-1", { userId: "u1" }),
+    ).rejects.toBeInstanceOf(BadRequestException);
   });
 
-  it("throws 404 if order missing", async () => {
-    (prisma.order as any).findUnique.mockResolvedValueOnce(null);
-    await expect(svc.createIntent("BMR-X")).rejects.toBeInstanceOf(
-      NotFoundException,
+  it("preserves the hidden 404 when ownership fails", async () => {
+    orders.findByReference.mockRejectedValueOnce(new NotFoundException());
+
+    await expect(
+      svc.createIntent("BMR-X", { guestToken: "wrong-token" }),
+    ).rejects.toBeInstanceOf(NotFoundException);
+    expect(wompi.buildIntent).not.toHaveBeenCalled();
+  });
+
+  it("passes a guest token to the same ownership check", async () => {
+    orders.findByReference.mockResolvedValueOnce({
+      id: "o1",
+      reference: "BMR-1",
+      status: "pending",
+      total: 100000,
+    } as any);
+    wompi.buildIntent.mockReturnValueOnce({
+      reference: "BMR-1",
+      amountInCents: 10000000,
+      currency: "COP",
+      publicKey: "pk",
+      integritySignature: "sig",
+    });
+
+    await svc.createIntent("BMR-1", { guestToken: "guest-token-1" });
+
+    expect(orders.findByReference).toHaveBeenCalledWith(
+      "BMR-1",
+      { guestToken: "guest-token-1" },
     );
   });
 });
@@ -101,6 +132,7 @@ describe("PaymentsService.processWebhook", () => {
   beforeEach(() => {
     mockReset(prisma);
     mockReset(wompi);
+    mockReset(orders);
   });
 
   it("rejects when signature invalid", async () => {

@@ -15,7 +15,15 @@ import { ShippingService } from "../shipping/shipping.service";
 import { CreateOrderDto } from "./dto/create-order.dto";
 import type { AuthUser } from "../../common/types/auth-user";
 import { OrderStatus } from "@prisma/client";
-import { hashGuestAccessToken } from "./order-access";
+import {
+  hashGuestAccessToken,
+  matchesGuestAccessToken,
+} from "./order-access";
+
+export interface OrderBuyer {
+  userId?: string;
+  guestToken?: string;
+}
 
 @Injectable()
 export class OrdersService {
@@ -134,12 +142,21 @@ export class OrdersService {
     return this.shape(order);
   }
 
-  async findByReference(reference: string) {
+  async findByReference(reference: string, buyer: OrderBuyer) {
     const order = await this.prisma.order.findUnique({
       where: { reference },
       include: { items: true },
     });
-    if (!order) throw new NotFoundException();
+    this.assertBuyerAccess(order, buyer);
+    return this.shape(order);
+  }
+
+  async findMineById(id: string, userId: string) {
+    const order = await this.prisma.order.findUnique({
+      where: { id },
+      include: { items: true },
+    });
+    this.assertBuyerAccess(order, { userId });
     return this.shape(order);
   }
 
@@ -200,6 +217,21 @@ export class OrdersService {
       createdAt: order.createdAt,
       updatedAt: order.updatedAt,
     };
+  }
+
+  private assertBuyerAccess(
+    order: { customerId: string | null; guestAccessTokenHash: string | null } | null,
+    buyer: OrderBuyer,
+  ): asserts order is NonNullable<typeof order> {
+    if (!order) throw new NotFoundException();
+
+    const allowed = order.customerId
+      ? order.customerId === buyer.userId
+      : matchesGuestAccessToken(
+          buyer.guestToken,
+          order.guestAccessTokenHash,
+        );
+    if (!allowed) throw new NotFoundException();
   }
 }
 

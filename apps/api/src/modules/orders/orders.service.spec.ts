@@ -1,5 +1,9 @@
 import { mockDeep, mockReset } from "jest-mock-extended";
-import { BadRequestException, ConflictException } from "@nestjs/common";
+import {
+  BadRequestException,
+  ConflictException,
+  NotFoundException,
+} from "@nestjs/common";
 import { PrismaService } from "../../prisma/prisma.service";
 import { CartService } from "../cart/cart.service";
 import { ShippingService } from "../shipping/shipping.service";
@@ -303,6 +307,93 @@ describe("OrdersService.findById", () => {
     await expect(
       svc.findById("o1", { id: "u1", permissions: ["orders:read:own"] } as any),
     ).rejects.toMatchObject({ status: 403 });
+  });
+});
+
+describe("OrdersService buyer access", () => {
+  beforeEach(() => {
+    mockReset(prisma);
+    mockReset(cart);
+    mockReset(shipping);
+  });
+
+  const buyerOrder = {
+    id: "o1",
+    customerId: "u1",
+    guestAccessTokenHash: null,
+    items: [],
+    shippingAddress: {},
+    status: "pending",
+    reference: "BMR-1",
+    subtotal: 0,
+    shippingCost: 0,
+    total: 0,
+    shippingMethod: "X",
+    guestEmail: null,
+    guestPhone: null,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  };
+
+  it("returns an order by reference to its authenticated owner", async () => {
+    (prisma.order as any).findUnique.mockResolvedValueOnce(buyerOrder);
+
+    const out = await svc.findByReference("BMR-1", { userId: "u1" });
+
+    expect(out.id).toBe("o1");
+    expect(out).not.toHaveProperty("guestAccessTokenHash");
+  });
+
+  it("hides an order by reference from another user", async () => {
+    (prisma.order as any).findUnique.mockResolvedValueOnce(buyerOrder);
+
+    await expect(
+      svc.findByReference("BMR-1", { userId: "u2" }),
+    ).rejects.toBeInstanceOf(NotFoundException);
+  });
+
+  it("returns a guest order only when the cookie token matches", async () => {
+    (prisma.order as any).findUnique.mockResolvedValueOnce({
+      ...buyerOrder,
+      customerId: null,
+      guestEmail: "guest@example.com",
+      guestAccessTokenHash: hashGuestAccessToken("guest-token-1"),
+    });
+
+    const out = await svc.findByReference("BMR-1", {
+      guestToken: "guest-token-1",
+    });
+
+    expect(out.id).toBe("o1");
+  });
+
+  it.each([
+    ["a different guest token", "guest-token-2", hashGuestAccessToken("guest-token-1")],
+    ["no guest token", undefined, hashGuestAccessToken("guest-token-1")],
+    ["a historical order without a hash", "guest-token-1", null],
+  ])("hides a guest order for %s", async (_case, guestToken, storedHash) => {
+    (prisma.order as any).findUnique.mockResolvedValueOnce({
+      ...buyerOrder,
+      customerId: null,
+      guestAccessTokenHash: storedHash,
+    });
+
+    await expect(
+      svc.findByReference("BMR-1", { guestToken }),
+    ).rejects.toBeInstanceOf(NotFoundException);
+  });
+
+  it("returns an order by id only to the authenticated owner", async () => {
+    (prisma.order as any).findUnique.mockResolvedValueOnce(buyerOrder);
+    const out = await svc.findMineById("o1", "u1");
+    expect(out.id).toBe("o1");
+  });
+
+  it("hides an order id from another authenticated user", async () => {
+    (prisma.order as any).findUnique.mockResolvedValueOnce(buyerOrder);
+    await expect(svc.findMineById("o1", "u2")).rejects.toBeInstanceOf(
+      NotFoundException,
+    );
   });
 });
 
