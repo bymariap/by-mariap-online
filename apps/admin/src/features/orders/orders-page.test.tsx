@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { OrderPageDTO } from "@bymariap/types";
 import { ordersApi } from "@/features/orders/api";
@@ -44,14 +44,19 @@ const page: OrderPageDTO = {
   pageSize: 20,
 };
 
-function renderPage() {
+function CurrentLocation() {
+  return <output data-testid="current-location">{useLocation().search}</output>;
+}
+
+function renderPage(initialEntry = "/pedidos") {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   return render(
     <QueryClientProvider client={queryClient}>
-      <MemoryRouter>
+      <MemoryRouter initialEntries={[initialEntry]}>
         <OrdersPage />
+        <CurrentLocation />
       </MemoryRouter>
     </QueryClientProvider>,
   );
@@ -102,9 +107,40 @@ describe("OrdersPage", () => {
       page: 1,
       pageSize: 20,
     }));
+    expect(screen.getByTestId("current-location")).toHaveTextContent("?search=Mar%C3%ADa&status=paid&from=2026-08-01&to=2026-08-23");
 
     await user.click(screen.getByRole("button", { name: "Limpiar filtros" }));
     await waitFor(() => expect(list).toHaveBeenLastCalledWith({ page: 1, pageSize: 20 }));
+    expect(screen.getByTestId("current-location")).toHaveTextContent("");
+  });
+
+  it("restaura filtros y página desde la URL", async () => {
+    renderPage("/pedidos?search=Mar%C3%ADa&status=paid&from=2026-08-01&to=2026-08-23&page=2");
+
+    await waitFor(() => expect(list).toHaveBeenLastCalledWith({
+      search: "María",
+      status: "paid",
+      from: "2026-08-01",
+      to: "2026-08-23",
+      page: 2,
+      pageSize: 20,
+    }));
+    expect(screen.getByLabelText("Buscar pedidos")).toHaveValue("María");
+    expect(screen.getByLabelText("Estado del pedido")).toHaveValue("paid");
+  });
+
+  it("bloquea un rango de fechas inválido sin consultar de nuevo", async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findAllByText("María Pérez");
+    const callsBeforeSubmit = list.mock.calls.length;
+
+    await user.type(screen.getByLabelText("Desde"), "2026-08-24");
+    await user.type(screen.getByLabelText("Hasta"), "2026-08-23");
+    await user.click(screen.getByRole("button", { name: "Aplicar filtros" }));
+
+    expect(screen.getByRole("alert")).toHaveTextContent("La fecha inicial no puede ser posterior a la fecha final.");
+    expect(list).toHaveBeenCalledTimes(callsBeforeSubmit);
   });
 
   it("diferencia una lista vacía y deshabilita la paginación en sus límites", async () => {

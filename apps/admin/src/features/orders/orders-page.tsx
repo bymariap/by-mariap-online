@@ -1,6 +1,6 @@
 import { FormEvent, useEffect, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import type { OrderListItemDTO, OrderStatus, PaymentStatus } from "@bymariap/types";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -54,11 +54,46 @@ function asQueryFilters(filters: FilterDraft, page: number): OrderListFilters {
   return query;
 }
 
+function draftFromSearchParams(searchParams: URLSearchParams): FilterDraft {
+  const status = searchParams.get("status");
+  return {
+    search: searchParams.get("search") ?? "",
+    status: statusOptions.some((option) => option.value === status) ? status as OrderStatus | "" : "",
+    from: searchParams.get("from") ?? "",
+    to: searchParams.get("to") ?? "",
+  };
+}
+
+function pageFromSearchParams(searchParams: URLSearchParams) {
+  const page = Number(searchParams.get("page"));
+  return Number.isInteger(page) && page > 0 ? page : 1;
+}
+
+function searchParamsFromFilters(filters: FilterDraft, page: number) {
+  const searchParams = new URLSearchParams();
+  if (filters.search.trim()) searchParams.set("search", filters.search.trim());
+  if (filters.status) searchParams.set("status", filters.status);
+  if (filters.from) searchParams.set("from", filters.from);
+  if (filters.to) searchParams.set("to", filters.to);
+  if (page > 1) searchParams.set("page", String(page));
+  return searchParams;
+}
+
 function errorMessage(error: unknown) {
   const status = (error as { status?: number; response?: { status?: number } })?.status
     ?? (error as { response?: { status?: number } })?.response?.status;
-  if (status === 403) return "No tienes permiso para consultar pedidos.";
-  return "No pudimos cargar los pedidos.";
+  if (status === 403) return {
+    title: "No tienes permiso para consultar pedidos.",
+    detail: "Solicita acceso al administrador de la cuenta.",
+  };
+  if (status === 400) return {
+    title: "No pudimos aplicar esos filtros.",
+    detail: "Revisa y corrige las fechas o los demás filtros antes de reintentar.",
+  };
+  return {
+    title: "No pudimos cargar los pedidos.",
+    detail: "Revisa tu conexión e inténtalo de nuevo.",
+  };
 }
 
 function PaymentState({ item }: { item: OrderListItemDTO }) {
@@ -166,19 +201,23 @@ function OrderCards({ items }: { items: OrderListItemDTO[] }) {
 }
 
 export function OrdersPage() {
-  const [draft, setDraft] = useState<FilterDraft>(emptyDraft);
-  const [committed, setCommitted] = useState<FilterDraft>(emptyDraft);
-  const [page, setPage] = useState(1);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const committed = useMemo(() => draftFromSearchParams(searchParams), [searchParams]);
+  const page = pageFromSearchParams(searchParams);
+  const [draft, setDraft] = useState<FilterDraft>(() => draftFromSearchParams(searchParams));
+  const [formError, setFormError] = useState<string | null>(null);
+
+  function updateUrl(nextFilters: FilterDraft, nextPage: number) {
+    setSearchParams(searchParamsFromFilters(nextFilters, nextPage));
+  }
 
   useEffect(() => {
+    if (draft.search.trim() === committed.search) return;
     const timeout = window.setTimeout(() => {
-      setCommitted((current) => current.search === draft.search
-        ? current
-        : { ...current, search: draft.search });
-      setPage(1);
+      updateUrl({ ...committed, search: draft.search.trim() }, 1);
     }, 350);
     return () => window.clearTimeout(timeout);
-  }, [draft.search]);
+  }, [committed, draft.search]);
 
   const filters = useMemo(() => asQueryFilters(committed, page), [committed, page]);
   const list = useQuery({
@@ -190,14 +229,20 @@ export function OrdersPage() {
 
   function applyFilters(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    setCommitted({ ...draft, search: draft.search.trim() });
-    setPage(1);
+    if (draft.from && draft.to && draft.from > draft.to) {
+      setFormError("La fecha inicial no puede ser posterior a la fecha final.");
+      return;
+    }
+    const nextDraft = { ...draft, search: draft.search.trim() };
+    setFormError(null);
+    setDraft(nextDraft);
+    updateUrl(nextDraft, 1);
   }
 
   function clearFilters() {
     setDraft(emptyDraft);
-    setCommitted(emptyDraft);
-    setPage(1);
+    setFormError(null);
+    updateUrl(emptyDraft, 1);
   }
 
   return (
@@ -210,31 +255,32 @@ export function OrdersPage() {
       <form className="grid gap-3 rounded-md border border-border p-4 sm:grid-cols-2 lg:grid-cols-[minmax(0,1fr)_180px_160px_160px_auto_auto]" onSubmit={applyFilters}>
         <div className="sm:col-span-2 lg:col-span-1">
           <label className="mb-1 block text-sm font-medium" htmlFor="orders-search">Buscar pedidos</label>
-          <Input id="orders-search" placeholder="Referencia, cliente, correo o teléfono" value={draft.search} onChange={(event) => setDraft((current) => ({ ...current, search: event.target.value }))} />
+          <Input id="orders-search" placeholder="Referencia, cliente, correo o teléfono" value={draft.search} onChange={(event) => { setFormError(null); setDraft((current) => ({ ...current, search: event.target.value })); }} />
         </div>
         <div>
           <label className="mb-1 block text-sm font-medium" htmlFor="orders-status">Estado del pedido</label>
-          <Select id="orders-status" value={draft.status} onChange={(event) => setDraft((current) => ({ ...current, status: event.target.value as OrderStatus | "" }))}>
+          <Select id="orders-status" value={draft.status} onChange={(event) => { setFormError(null); setDraft((current) => ({ ...current, status: event.target.value as OrderStatus | "" })); }}>
             {statusOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
           </Select>
         </div>
         <div>
           <label className="mb-1 block text-sm font-medium" htmlFor="orders-from">Desde</label>
-          <Input id="orders-from" type="date" value={draft.from} onChange={(event) => setDraft((current) => ({ ...current, from: event.target.value }))} />
+          <Input id="orders-from" type="date" value={draft.from} onChange={(event) => { setFormError(null); setDraft((current) => ({ ...current, from: event.target.value })); }} />
         </div>
         <div>
           <label className="mb-1 block text-sm font-medium" htmlFor="orders-to">Hasta</label>
-          <Input id="orders-to" type="date" value={draft.to} onChange={(event) => setDraft((current) => ({ ...current, to: event.target.value }))} />
+          <Input id="orders-to" type="date" value={draft.to} onChange={(event) => { setFormError(null); setDraft((current) => ({ ...current, to: event.target.value })); }} />
         </div>
         <div className="flex items-end"><Button className="w-full" type="submit" variant="outline">Aplicar filtros</Button></div>
         <div className="flex items-end"><Button className="w-full" type="button" variant="ghost" onClick={clearFilters}>Limpiar filtros</Button></div>
+        {formError && <p className="sm:col-span-2 lg:col-span-6 text-sm text-destructive" role="alert">{formError}</p>}
       </form>
 
       {list.isLoading && <OrdersLoading />}
       {list.isError && (
         <div className="rounded-md border border-border p-6" role="alert">
-          <p className="font-medium">{errorMessage(list.error)}</p>
-          <p className="mt-1 text-sm text-muted-foreground">Revisa tu conexión e inténtalo de nuevo.</p>
+          <p className="font-medium">{errorMessage(list.error).title}</p>
+          <p className="mt-1 text-sm text-muted-foreground">{errorMessage(list.error).detail}</p>
           <Button className="mt-4" onClick={() => list.refetch()} variant="outline">Reintentar</Button>
         </div>
       )}
@@ -244,8 +290,8 @@ export function OrdersPage() {
           <nav aria-label="Paginación de pedidos" className="flex items-center justify-between gap-3">
             <p className="text-sm text-muted-foreground">Página {list.data.page} de {totalPages} · {list.data.total} pedidos</p>
             <div className="flex gap-2">
-              <Button aria-label="Página anterior" disabled={list.data.page <= 1 || list.isFetching} onClick={() => setPage((current) => Math.max(1, current - 1))} size="sm" variant="outline">Anterior</Button>
-              <Button aria-label="Página siguiente" disabled={list.data.page >= totalPages || list.isFetching} onClick={() => setPage((current) => Math.min(totalPages, current + 1))} size="sm" variant="outline">Siguiente</Button>
+              <Button aria-label="Página anterior" disabled={list.data.page <= 1 || list.isFetching} onClick={() => updateUrl(committed, Math.max(1, page - 1))} size="sm" variant="outline">Anterior</Button>
+              <Button aria-label="Página siguiente" disabled={list.data.page >= totalPages || list.isFetching} onClick={() => updateUrl(committed, Math.min(totalPages, page + 1))} size="sm" variant="outline">Siguiente</Button>
             </div>
           </nav>
         </>
