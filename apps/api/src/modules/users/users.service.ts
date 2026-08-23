@@ -49,13 +49,11 @@ export class UsersService {
   }
 
   async updateMe(userId: string, dto: UpdateMeDto) {
-    const updated = await this.prisma.user.update({
+    await this.prisma.user.update({
       where: { id: userId },
       data: { fullName: dto.fullName, phone: dto.phone },
-      include: { role: true },
     });
-    const { passwordHash, ...safe } = updated;
-    return safe;
+    return this.findMe(userId);
   }
 
   async findAll() {

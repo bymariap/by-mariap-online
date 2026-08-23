@@ -68,7 +68,9 @@ describe("UsersService.findMe", () => {
 describe("UsersService.updateMe", () => {
   beforeEach(() => mockReset(prisma));
 
-  it("updates fullName and phone only", async () => {
+  it("updates current-user fields and returns the safe session profile", async () => {
+    const createdAt = new Date("2026-08-22T10:00:00.000Z");
+    const updatedAt = new Date("2026-08-22T12:00:00.000Z");
     (prisma.user as any).update.mockResolvedValueOnce({
       id: "u1",
       email: "a@b.c",
@@ -76,17 +78,58 @@ describe("UsersService.updateMe", () => {
       phone: "300",
       passwordHash: "h",
       roleId: "r1",
-      role: { name: "admin" },
-      createdAt: new Date(),
-      updatedAt: new Date(),
+      createdAt,
+      updatedAt,
     });
+    (prisma.user as any).findUnique.mockResolvedValueOnce({
+      id: "u1",
+      email: "a@b.c",
+      fullName: "New",
+      phone: "300",
+      passwordHash: "h",
+      roleId: "r1",
+      role: {
+        id: "r1",
+        name: "admin",
+        description: "Administrator",
+        permissions: [
+          { roleId: "r1", permissionId: "p1", permission: { id: "p1", key: "users:read", description: "Read users" } },
+          { roleId: "r1", permissionId: "p2", permission: { id: "p2", key: "orders:write:status", description: "Update order status" } },
+        ],
+      },
+      specialist: {
+        id: "s1",
+        userId: "u1",
+        bio: "Skin-care specialist",
+        specialties: ["facials"],
+        avatarUrl: "https://cdn.example.test/s1.jpg",
+      },
+      createdAt,
+      updatedAt,
+    });
+
     const out = await svc.updateMe("u1", { fullName: "New", phone: "300" });
+
     expect(prisma.user.update).toHaveBeenCalledWith({
       where: { id: "u1" },
       data: { fullName: "New", phone: "300" },
-      include: { role: true },
     });
-    expect(out.fullName).toBe("New");
+    expect(out).toEqual({
+      id: "u1",
+      email: "a@b.c",
+      fullName: "New",
+      phone: "300",
+      createdAt,
+      updatedAt,
+      role: { id: "r1", name: "admin" },
+      specialist: {
+        id: "s1",
+        bio: "Skin-care specialist",
+        specialties: ["facials"],
+        avatarUrl: "https://cdn.example.test/s1.jpg",
+      },
+      permissions: ["users:read", "orders:write:status"],
+    });
   });
 });
 
