@@ -146,7 +146,10 @@ export class OrdersService {
   async listAdmin(dto: ListOrdersQueryDto): Promise<OrderPageDTO> {
     const page = dto.page ?? 1;
     const pageSize = dto.pageSize ?? 20;
-    const where = this.buildAdminWhere(dto);
+    const guestOrderIds = dto.search
+      ? await this.findGuestFullNameOrderIds(dto.search)
+      : [];
+    const where = this.buildAdminWhere(dto, guestOrderIds);
     const select = {
       id: true,
       reference: true,
@@ -255,7 +258,10 @@ export class OrdersService {
     return this.findAdminById(id);
   }
 
-  private buildAdminWhere(dto: ListOrdersQueryDto): Prisma.OrderWhereInput {
+  private buildAdminWhere(
+    dto: ListOrdersQueryDto,
+    guestOrderIds: string[],
+  ): Prisma.OrderWhereInput {
     const where: Prisma.OrderWhereInput = {};
     if (dto.status) where.status = dto.status;
 
@@ -271,7 +277,7 @@ export class OrdersService {
       where.createdAt = createdAt;
     }
 
-    const search = dto.search?.trim();
+    const search = dto.search;
     if (search) {
       where.OR = [
         { reference: { contains: search, mode: "insensitive" } },
@@ -288,10 +294,20 @@ export class OrdersService {
             },
           },
         },
-        { shippingAddress: { path: ["fullName"], string_contains: search } },
+        { id: { in: guestOrderIds } },
       ];
     }
     return where;
+  }
+
+  private async findGuestFullNameOrderIds(search: string): Promise<string[]> {
+    const rows = await this.prisma.$queryRaw<{ id: string }[]>(Prisma.sql`
+      SELECT "id"
+      FROM "Order"
+      WHERE "customerId" IS NULL
+        AND "shippingAddress" ->> 'fullName' ILIKE ${`%${search}%`}
+    `);
+    return rows.map((row) => row.id);
   }
 
   private shapeAdminListRow(order: any): OrderPageDTO["items"][number] {

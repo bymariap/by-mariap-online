@@ -7,6 +7,7 @@ import {
   IsString,
   Matches,
   Max,
+  MaxLength,
   Min,
   Validate,
   ValidatorConstraint,
@@ -33,7 +34,11 @@ export class ListOrdersQueryDto {
   status?: OrderStatus;
 
   @IsOptional()
+  @Transform(({ value }) =>
+    typeof value === "string" ? value.trim() || undefined : value,
+  )
   @IsString()
+  @MaxLength(100)
   search?: string;
 
   @IsOptional()

@@ -310,6 +310,26 @@ describe("ListOrdersQueryDto", () => {
     const dto = plainToInstance(ListOrdersQueryDto, input);
     expect(await validate(dto)).not.toHaveLength(0);
   });
+
+  it("normalizes surrounding whitespace and treats an empty search as absent", async () => {
+    const trimmed = plainToInstance(ListOrdersQueryDto, {
+      search: "  María  ",
+    });
+    const empty = plainToInstance(ListOrdersQueryDto, { search: "   " });
+
+    expect(trimmed.search).toBe("María");
+    expect(await validate(trimmed)).toHaveLength(0);
+    expect(empty.search).toBeUndefined();
+    expect(await validate(empty)).toHaveLength(0);
+  });
+
+  it("rejects a search longer than 100 characters", async () => {
+    const dto = plainToInstance(ListOrdersQueryDto, {
+      search: "a".repeat(101),
+    });
+
+    expect(await validate(dto)).not.toHaveLength(0);
+  });
 });
 
 describe("OrdersService.listAdmin", () => {
@@ -354,8 +374,9 @@ describe("OrdersService.listAdmin", () => {
     expect(out.items[0].payment).not.toHaveProperty("rawPayload");
   });
 
-  it("applies the same status, identity search and Bogota calendar bounds to rows and count", async () => {
+  it("uses an ILIKE guest-name match and shares all filters between rows and count", async () => {
     (prisma.$transaction as any).mockResolvedValueOnce([[], 0]);
+    (prisma.$queryRaw as any).mockResolvedValueOnce([{ id: "guest-1" }]);
     const query = {
       page: 2,
       pageSize: 10,
@@ -366,6 +387,11 @@ describe("OrdersService.listAdmin", () => {
     } as any;
 
     await svc.listAdmin(query);
+
+    expect((prisma.$queryRaw as jest.Mock).mock.calls[0][0]).toMatchObject({
+      strings: expect.arrayContaining([expect.stringContaining("ILIKE")]),
+      values: ["%MARÍA%"],
+    });
 
     const where = {
       status: "paid",
@@ -388,12 +414,7 @@ describe("OrdersService.listAdmin", () => {
             },
           },
         },
-        {
-          shippingAddress: {
-            path: ["fullName"],
-            string_contains: "MARÍA",
-          },
-        },
+        { id: { in: ["guest-1"] } },
       ],
     };
     expect(prisma.order.findMany).toHaveBeenCalledWith(
