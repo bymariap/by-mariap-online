@@ -1,7 +1,6 @@
 import {
   BadRequestException,
   ConflictException,
-  ForbiddenException,
   HttpException,
   HttpStatus,
   Injectable,
@@ -13,12 +12,14 @@ import { PrismaService } from "../../prisma/prisma.service";
 import { CartService, CartOwner } from "../cart/cart.service";
 import { ShippingService } from "../shipping/shipping.service";
 import { CreateOrderDto } from "./dto/create-order.dto";
-import type { AuthUser } from "../../common/types/auth-user";
 import { OrderStatus } from "@prisma/client";
+import { fromZonedTime } from "date-fns-tz";
+import type { OrderAdminDTO, OrderPageDTO } from "@bymariap/types";
 import {
   hashGuestAccessToken,
   matchesGuestAccessToken,
 } from "./order-access";
+import { ListOrdersQueryDto } from "./dto/list-orders-query.dto";
 
 export interface OrderBuyer {
   userId?: string;
@@ -125,23 +126,6 @@ export class OrdersService {
     });
   }
 
-  async findById(id: string, user: AuthUser) {
-    const order = await this.prisma.order.findUnique({
-      where: { id },
-      include: { items: true },
-    });
-    if (!order) throw new NotFoundException();
-
-    const wide =
-      user.permissions.includes("orders:read") ||
-      user.permissions.includes("*");
-    if (!wide) {
-      const isOwner = order.customerId === user.id;
-      if (!isOwner) throw new ForbiddenException();
-    }
-    return this.shape(order);
-  }
-
   async findByReference(reference: string, buyer: OrderBuyer) {
     return this.findBuyerOrder({ reference }, buyer);
   }
@@ -159,29 +143,225 @@ export class OrdersService {
     return rows.map((o) => this.shape(o));
   }
 
-  async listAdmin(status?: OrderStatus) {
-    const rows = await this.prisma.order.findMany({
-      where: status ? { status } : {},
-      include: { items: true },
-      orderBy: { createdAt: "desc" },
+  async listAdmin(dto: ListOrdersQueryDto): Promise<OrderPageDTO> {
+    const page = dto.page ?? 1;
+    const pageSize = dto.pageSize ?? 20;
+    const where = this.buildAdminWhere(dto);
+    const select = {
+      id: true,
+      reference: true,
+      status: true,
+      total: true,
+      createdAt: true,
+      guestEmail: true,
+      guestPhone: true,
+      shippingAddress: true,
+      customer: {
+        select: { id: true, fullName: true, email: true, phone: true },
+      },
+      payment: {
+        select: {
+          provider: true,
+          status: true,
+          providerTxId: true,
+          amount: true,
+          currency: true,
+          updatedAt: true,
+        },
+      },
+    } satisfies Prisma.OrderSelect;
+    const [rows, total] = await this.prisma.$transaction([
+      this.prisma.order.findMany({
+        where,
+        select,
+        skip: (page - 1) * pageSize,
+        take: pageSize,
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      }),
+      this.prisma.order.count({ where }),
+    ]);
+
+    return {
+      items: rows.map((order) => this.shapeAdminListRow(order)),
+      total,
+      page,
+      pageSize,
+    };
+  }
+
+  async findAdminById(id: string): Promise<OrderAdminDTO> {
+    const order = await this.prisma.order.findUnique({
+      where: { id },
+      select: {
+        id: true,
+        reference: true,
+        status: true,
+        customerId: true,
+        guestEmail: true,
+        guestPhone: true,
+        subtotal: true,
+        shippingCost: true,
+        total: true,
+        shippingAddress: true,
+        shippingMethod: true,
+        createdAt: true,
+        updatedAt: true,
+        items: {
+          select: {
+            id: true,
+            productId: true,
+            nameSnapshot: true,
+            quantity: true,
+            unitPriceSnapshot: true,
+          },
+        },
+        customer: {
+          select: { id: true, fullName: true, email: true, phone: true },
+        },
+        payment: {
+          select: {
+            provider: true,
+            status: true,
+            providerTxId: true,
+            amount: true,
+            currency: true,
+            updatedAt: true,
+          },
+        },
+      },
     });
-    return rows.map((o) => this.shape(o));
+    if (!order) throw new NotFoundException();
+    return this.shapeAdminDetail(order);
   }
 
   async updateStatus(id: string, next: OrderStatus) {
-    const order = await this.prisma.order.findUnique({ where: { id } });
+    const order = await this.prisma.order.findUnique({
+      where: { id },
+      select: { id: true, status: true },
+    });
     if (!order) throw new NotFoundException();
-    if (!isValidTransition(order.status, next)) {
-      throw new BadRequestException(
+    if (!isValidAdminTransition(order.status, next)) {
+      throw new ConflictException(
         `Invalid transition ${order.status} → ${next}`,
       );
     }
-    const updated = await this.prisma.order.update({
-      where: { id },
+    const updated = await this.prisma.order.updateMany({
+      where: { id, status: order.status },
       data: { status: next },
-      include: { items: true },
     });
-    return this.shape(updated);
+    if (updated.count === 0) {
+      throw new ConflictException("Order status changed before this update");
+    }
+    return this.findAdminById(id);
+  }
+
+  private buildAdminWhere(dto: ListOrdersQueryDto): Prisma.OrderWhereInput {
+    const where: Prisma.OrderWhereInput = {};
+    if (dto.status) where.status = dto.status;
+
+    if (dto.from || dto.to) {
+      const createdAt: Prisma.DateTimeFilter = {};
+      if (dto.from) {
+        createdAt.gte = fromZonedTime(`${dto.from}T00:00:00`, "America/Bogota");
+      }
+      if (dto.to) {
+        const dayStart = fromZonedTime(`${dto.to}T00:00:00`, "America/Bogota");
+        createdAt.lte = new Date(dayStart.getTime() + 24 * 60 * 60 * 1000 - 1);
+      }
+      where.createdAt = createdAt;
+    }
+
+    const search = dto.search?.trim();
+    if (search) {
+      where.OR = [
+        { reference: { contains: search, mode: "insensitive" } },
+        { guestEmail: { contains: search, mode: "insensitive" } },
+        { guestPhone: { contains: search, mode: "insensitive" } },
+        {
+          customer: {
+            is: {
+              OR: [
+                { fullName: { contains: search, mode: "insensitive" } },
+                { email: { contains: search, mode: "insensitive" } },
+                { phone: { contains: search, mode: "insensitive" } },
+              ],
+            },
+          },
+        },
+        { shippingAddress: { path: ["fullName"], string_contains: search } },
+      ];
+    }
+    return where;
+  }
+
+  private shapeAdminListRow(order: any): OrderPageDTO["items"][number] {
+    return {
+      id: order.id,
+      reference: order.reference,
+      status: order.status,
+      customer: this.shapeAdminCustomer(order),
+      payment: this.shapeAdminPayment(order.payment),
+      total: order.total,
+      createdAt: order.createdAt.toISOString(),
+    };
+  }
+
+  private shapeAdminDetail(order: any): OrderAdminDTO {
+    return {
+      id: order.id,
+      reference: order.reference,
+      status: order.status,
+      customerId: order.customerId,
+      guestEmail: order.guestEmail,
+      guestPhone: order.guestPhone,
+      subtotal: order.subtotal,
+      shippingCost: order.shippingCost,
+      total: order.total,
+      shippingAddress: order.shippingAddress,
+      shippingMethod: order.shippingMethod,
+      items: order.items.map((item: any) => ({
+        id: item.id,
+        productId: item.productId,
+        nameSnapshot: item.nameSnapshot,
+        quantity: item.quantity,
+        unitPriceSnapshot: item.unitPriceSnapshot,
+      })),
+      createdAt: order.createdAt.toISOString(),
+      updatedAt: order.updatedAt.toISOString(),
+      customer: this.shapeAdminCustomer(order),
+      payment: this.shapeAdminPayment(order.payment),
+      allowedNextStatuses: ADMIN_TRANSITIONS[order.status as OrderStatus],
+    };
+  }
+
+  private shapeAdminCustomer(order: any) {
+    if (order.customer) {
+      return {
+        id: order.customer.id,
+        fullName: order.customer.fullName,
+        email: order.customer.email,
+        phone: order.customer.phone,
+        kind: "registered" as const,
+      };
+    }
+    return {
+      id: null,
+      fullName: order.shippingAddress?.fullName ?? "Guest",
+      email: order.guestEmail,
+      phone: order.guestPhone,
+      kind: "guest" as const,
+    };
+  }
+
+  private shapeAdminPayment(payment: any) {
+    return {
+      provider: payment.provider,
+      status: payment.status,
+      providerTxId: payment.providerTxId,
+      amount: payment.amount,
+      currency: payment.currency,
+      updatedAt: payment.updatedAt.toISOString(),
+    };
   }
 
   private shape(order: any) {
@@ -243,15 +423,18 @@ export class OrdersService {
   }
 }
 
-const TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
-  pending: ["paid", "cancelled"],
-  paid: ["preparing", "cancelled"],
-  preparing: ["shipped", "cancelled"],
+const ADMIN_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
+  pending: [],
+  paid: ["preparing"],
+  preparing: ["shipped"],
   shipped: ["delivered"],
   delivered: [],
   cancelled: [],
 };
 
-export function isValidTransition(from: OrderStatus, to: OrderStatus): boolean {
-  return TRANSITIONS[from]?.includes(to) ?? false;
+export function isValidAdminTransition(
+  from: OrderStatus,
+  to: OrderStatus,
+): boolean {
+  return ADMIN_TRANSITIONS[from].includes(to);
 }

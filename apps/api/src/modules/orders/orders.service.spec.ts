@@ -9,6 +9,9 @@ import { CartService } from "../cart/cart.service";
 import { ShippingService } from "../shipping/shipping.service";
 import { OrdersService } from "./orders.service";
 import { hashGuestAccessToken } from "./order-access";
+import { ListOrdersQueryDto } from "./dto/list-orders-query.dto";
+import { plainToInstance } from "class-transformer";
+import { validate } from "class-validator";
 
 const prisma = mockDeep<PrismaService>();
 const cart = mockDeep<CartService>();
@@ -256,57 +259,209 @@ describe("OrdersService.createFromCart", () => {
   });
 });
 
-describe("OrdersService.findById", () => {
+const adminOrder = {
+  id: "o1",
+  reference: "BMR-1",
+  status: "paid",
+  customerId: "u1",
+  guestEmail: null,
+  guestPhone: null,
+  guestAccessTokenHash: "must-not-leak",
+  subtotal: 100000,
+  shippingCost: 10000,
+  total: 110000,
+  shippingAddress: { fullName: "María Pérez", address: "Calle 1" },
+  shippingMethod: "Entrega",
+  items: [
+    {
+      id: "oi1",
+      productId: "p1",
+      nameSnapshot: "Crema",
+      quantity: 1,
+      unitPriceSnapshot: 100000,
+    },
+  ],
+  customer: {
+    id: "u1",
+    fullName: "María Pérez",
+    email: "maria@example.com",
+    phone: "3000000000",
+  },
+  payment: {
+    provider: "wompi",
+    status: "approved",
+    providerTxId: "tx-1",
+    amount: 110000,
+    currency: "COP",
+    rawPayload: { secret: "must-not-leak" },
+    updatedAt: new Date("2026-08-22T12:00:00.000Z"),
+  },
+  createdAt: new Date("2026-08-22T12:00:00.000Z"),
+  updatedAt: new Date("2026-08-22T13:00:00.000Z"),
+};
+
+describe("ListOrdersQueryDto", () => {
+  it.each([
+    [{ page: "0" }],
+    [{ pageSize: "101" }],
+    [{ pageSize: "nope" }],
+    [{ from: "2026-08-23", to: "2026-08-22" }],
+  ])("rejects invalid pagination and date ranges: %j", async (input) => {
+    const dto = plainToInstance(ListOrdersQueryDto, input);
+    expect(await validate(dto)).not.toHaveLength(0);
+  });
+});
+
+describe("OrdersService.listAdmin", () => {
+  beforeEach(() => mockReset(prisma));
+
+  it("uses defaults and returns compact paginated rows", async () => {
+    (prisma.$transaction as any).mockResolvedValueOnce([[adminOrder], 1]);
+
+    const out = await svc.listAdmin({} as any);
+
+    expect(out).toEqual({
+      items: [
+        {
+          id: "o1",
+          reference: "BMR-1",
+          status: "paid",
+          customer: {
+            id: "u1",
+            fullName: "María Pérez",
+            email: "maria@example.com",
+            phone: "3000000000",
+            kind: "registered",
+          },
+          payment: {
+            provider: "wompi",
+            status: "approved",
+            providerTxId: "tx-1",
+            amount: 110000,
+            currency: "COP",
+            updatedAt: "2026-08-22T12:00:00.000Z",
+          },
+          total: 110000,
+          createdAt: "2026-08-22T12:00:00.000Z",
+        },
+      ],
+      total: 1,
+      page: 1,
+      pageSize: 20,
+    });
+    expect(out.items[0]).not.toHaveProperty("items");
+    expect(out.items[0]).not.toHaveProperty("shippingAddress");
+    expect(out.items[0].payment).not.toHaveProperty("rawPayload");
+  });
+
+  it("applies the same status, identity search and Bogota calendar bounds to rows and count", async () => {
+    (prisma.$transaction as any).mockResolvedValueOnce([[], 0]);
+    const query = {
+      page: 2,
+      pageSize: 10,
+      status: "paid",
+      search: "MARÍA",
+      from: "2026-08-21",
+      to: "2026-08-22",
+    } as any;
+
+    await svc.listAdmin(query);
+
+    const where = {
+      status: "paid",
+      createdAt: {
+        gte: new Date("2026-08-21T05:00:00.000Z"),
+        lte: new Date("2026-08-23T04:59:59.999Z"),
+      },
+      OR: [
+        { reference: { contains: "MARÍA", mode: "insensitive" } },
+        { guestEmail: { contains: "MARÍA", mode: "insensitive" } },
+        { guestPhone: { contains: "MARÍA", mode: "insensitive" } },
+        {
+          customer: {
+            is: {
+              OR: [
+                { fullName: { contains: "MARÍA", mode: "insensitive" } },
+                { email: { contains: "MARÍA", mode: "insensitive" } },
+                { phone: { contains: "MARÍA", mode: "insensitive" } },
+              ],
+            },
+          },
+        },
+        {
+          shippingAddress: {
+            path: ["fullName"],
+            string_contains: "MARÍA",
+          },
+        },
+      ],
+    };
+    expect(prisma.order.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where,
+        skip: 10,
+        take: 10,
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      }),
+    );
+    expect(prisma.order.count).toHaveBeenCalledWith({ where });
+    expect(prisma.$transaction).toHaveBeenCalledWith(expect.any(Array));
+  });
+});
+
+describe("OrdersService.findAdminById", () => {
   beforeEach(() => {
     mockReset(prisma);
-    mockReset(cart);
-    mockReset(shipping);
   });
 
-  it("returns the order when admin asks", async () => {
+  it("returns registered customer, safe detail data, and its next fulfillment status", async () => {
     (prisma.order as any).findUnique.mockResolvedValueOnce({
-      id: "o1",
-      customerId: "u2",
-      items: [],
-      shippingAddress: {},
-      status: "paid",
-      reference: "BMR-1",
-      subtotal: 0,
-      shippingCost: 0,
-      total: 0,
-      shippingMethod: "X",
-      guestEmail: null,
-      guestPhone: null,
-      createdAt: new Date(),
-      updatedAt: new Date(),
+      ...adminOrder,
     });
-    const out = await svc.findById("o1", {
+    const out = await svc.findAdminById("o1");
+
+    expect(out.customer).toEqual({
       id: "u1",
-      permissions: ["orders:read"],
-    } as any);
-    expect(out.id).toBe("o1");
+      fullName: "María Pérez",
+      email: "maria@example.com",
+      phone: "3000000000",
+      kind: "registered",
+    });
+    expect(out.payment).toEqual({
+      provider: "wompi",
+      status: "approved",
+      providerTxId: "tx-1",
+      amount: 110000,
+      currency: "COP",
+      updatedAt: "2026-08-22T12:00:00.000Z",
+    });
+    expect(out.items).toEqual(adminOrder.items);
+    expect(out.shippingAddress).toEqual(adminOrder.shippingAddress);
+    expect(out.allowedNextStatuses).toEqual(["preparing"]);
+    expect(out).not.toHaveProperty("guestAccessTokenHash");
+    expect(out.payment).not.toHaveProperty("rawPayload");
   });
 
-  it("rejects when customer asks for someone else's order", async () => {
+  it("builds guest identity from the shipping name and returns 404 when absent", async () => {
     (prisma.order as any).findUnique.mockResolvedValueOnce({
-      id: "o1",
-      customerId: "u2",
-      items: [],
-      shippingAddress: {},
-      status: "paid",
-      reference: "BMR-1",
-      subtotal: 0,
-      shippingCost: 0,
-      total: 0,
-      shippingMethod: "X",
-      guestEmail: null,
-      guestPhone: null,
-      createdAt: new Date(),
-      updatedAt: new Date(),
+      ...adminOrder,
+      customerId: null,
+      customer: null,
+      guestEmail: "guest@example.com",
+      guestPhone: "3110000000",
     });
-    await expect(
-      svc.findById("o1", { id: "u1", permissions: ["orders:read:own"] } as any),
-    ).rejects.toMatchObject({ status: 403 });
+    expect((await svc.findAdminById("o1")).customer).toEqual({
+      id: null,
+      fullName: "María Pérez",
+      email: "guest@example.com",
+      phone: "3110000000",
+      kind: "guest",
+    });
+
+    (prisma.order as any).findUnique.mockResolvedValueOnce(null);
+    await expect(svc.findAdminById("missing")).rejects.toBeInstanceOf(
+      NotFoundException,
+    );
   });
 });
 
@@ -462,49 +617,67 @@ describe("OrdersService.updateStatus", () => {
     updatedAt: new Date(),
   };
 
-  it("allows pending → paid", async () => {
+  it("moves paid to preparing with compare-and-set and returns freshly shaped admin detail", async () => {
+    (prisma.order as any).findUnique
+      .mockResolvedValueOnce({ ...baseOrder, status: "paid" })
+      .mockResolvedValueOnce({ ...adminOrder, status: "preparing" });
+    (prisma.order as any).updateMany.mockResolvedValueOnce({ count: 1 });
+
+    const out = await svc.updateStatus("o1", "preparing");
+
+    expect(prisma.order.updateMany).toHaveBeenCalledWith({
+      where: { id: "o1", status: "paid" },
+      data: { status: "preparing" },
+    });
+    expect(out.status).toBe("preparing");
+    expect(out.allowedNextStatuses).toEqual(["shipped"]);
+  });
+
+  it.each([
+    ["preparing", "shipped", ["delivered"]],
+    ["shipped", "delivered", []],
+  ])(
+    "moves %s to %s through the admin fulfillment path",
+    async (from, to, expectedNextStatuses) => {
+      (prisma.order as any).findUnique
+        .mockResolvedValueOnce({ ...baseOrder, status: from })
+        .mockResolvedValueOnce({ ...adminOrder, status: to });
+      (prisma.order as any).updateMany.mockResolvedValueOnce({ count: 1 });
+
+      const out = await svc.updateStatus("o1", to as any);
+
+      expect(out.status).toBe(to);
+      expect(out.allowedNextStatuses).toEqual(expectedNextStatuses);
+    },
+  );
+
+  it.each([
+    ["pending", "paid"],
+    ["paid", "cancelled"],
+    ["preparing", "paid"],
+    ["shipped", "preparing"],
+    ["delivered", "shipped"],
+  ])("rejects admin transition %s → %s", async (from, to) => {
     (prisma.order as any).findUnique.mockResolvedValueOnce({
       ...baseOrder,
-      status: "pending",
+      status: from,
     });
-    (prisma.order as any).update.mockResolvedValueOnce({
+
+    await expect(svc.updateStatus("o1", to as any)).rejects.toBeInstanceOf(
+      ConflictException,
+    );
+    expect(prisma.order.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("returns conflict when a concurrent update makes the compare-and-set stale", async () => {
+    (prisma.order as any).findUnique.mockResolvedValueOnce({
       ...baseOrder,
       status: "paid",
     });
-    const out = await svc.updateStatus("o1", "paid");
-    expect(out.status).toBe("paid");
-  });
+    (prisma.order as any).updateMany.mockResolvedValueOnce({ count: 0 });
 
-  it("rejects delivered → pending", async () => {
-    (prisma.order as any).findUnique.mockResolvedValueOnce({
-      ...baseOrder,
-      status: "delivered",
-    });
-    await expect(svc.updateStatus("o1", "pending")).rejects.toBeInstanceOf(
-      Error,
-    ); // BadRequestException
-  });
-
-  it("cancel allowed from pending", async () => {
-    (prisma.order as any).findUnique.mockResolvedValueOnce({
-      ...baseOrder,
-      status: "pending",
-    });
-    (prisma.order as any).update.mockResolvedValueOnce({
-      ...baseOrder,
-      status: "cancelled",
-    });
-    const out = await svc.updateStatus("o1", "cancelled");
-    expect(out.status).toBe("cancelled");
-  });
-
-  it("cancel rejected from shipped", async () => {
-    (prisma.order as any).findUnique.mockResolvedValueOnce({
-      ...baseOrder,
-      status: "shipped",
-    });
-    await expect(svc.updateStatus("o1", "cancelled")).rejects.toBeInstanceOf(
-      Error,
+    await expect(svc.updateStatus("o1", "preparing")).rejects.toBeInstanceOf(
+      ConflictException,
     );
   });
 });

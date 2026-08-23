@@ -15,10 +15,10 @@ import { Public } from "../../common/decorators/public.decorator";
 import { CurrentUser } from "../../common/decorators/current-user.decorator";
 import { RequirePermissions } from "../../common/decorators/require-permissions.decorator";
 import type { AuthUser } from "../../common/types/auth-user";
-import { OrderStatus } from "@prisma/client";
 import { OrdersService } from "./orders.service";
 import { CreateOrderDto } from "./dto/create-order.dto";
 import { UpdateOrderStatusDto } from "./dto/update-order-status.dto";
+import { ListOrdersQueryDto } from "./dto/list-orders-query.dto";
 import { ensureGuestToken, readGuestToken } from "../cart/guest-token";
 
 @Controller()
@@ -69,14 +69,14 @@ export class OrdersController {
 
   @Get("admin/orders")
   @RequirePermissions("orders:read")
-  list(@Query("status") status?: OrderStatus) {
-    return this.svc.listAdmin(status);
+  list(@Query() query: ListOrdersQueryDto) {
+    return this.svc.listAdmin(query);
   }
 
   @Get("admin/orders/:id")
   @RequirePermissions("orders:read")
-  get(@Param("id") id: string, @CurrentUser() user: AuthUser) {
-    return this.svc.findById(id, user);
+  get(@Param("id") id: string) {
+    return this.svc.findAdminById(id);
   }
 
   @Patch("admin/orders/:id/status")
