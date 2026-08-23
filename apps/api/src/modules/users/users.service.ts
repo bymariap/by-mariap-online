@@ -11,11 +11,41 @@ export class UsersService {
 
   async findMe(userId: string) {
     const user = await this.prisma.user.findUnique({
-      where: { id: userId }, include: { role: true, specialist: true },
+      where: { id: userId },
+      include: {
+        role: {
+          include: {
+            permissions: {
+              include: { permission: true },
+            },
+          },
+        },
+        specialist: true,
+      },
     });
     if (!user) throw new NotFoundException();
-    const { passwordHash, ...safe } = user;
-    return safe;
+
+    return {
+      id: user.id,
+      email: user.email,
+      fullName: user.fullName,
+      phone: user.phone,
+      createdAt: user.createdAt,
+      updatedAt: user.updatedAt,
+      role: {
+        id: user.role.id,
+        name: user.role.name,
+      },
+      specialist: user.specialist
+        ? {
+            id: user.specialist.id,
+            bio: user.specialist.bio,
+            specialties: user.specialist.specialties,
+            avatarUrl: user.specialist.avatarUrl,
+          }
+        : null,
+      permissions: user.role.permissions.map(({ permission }) => permission.key),
+    };
   }
 
   async updateMe(userId: string, dto: UpdateMeDto) {

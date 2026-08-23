@@ -41,9 +41,8 @@ import { UploadsModule } from "./modules/uploads/uploads.module";
     UploadsModule,
   ],
   providers: [
-    // TEMP: rutas sin protección para pruebas locales. Revertir antes de commitear.
-    // { provide: APP_GUARD, useClass: JwtAuthGuard },
-    // { provide: APP_GUARD, useClass: PermissionsGuard },
+    { provide: APP_GUARD, useClass: JwtAuthGuard },
+    { provide: APP_GUARD, useClass: PermissionsGuard },
   ],
 })
 export class AppModule {}
