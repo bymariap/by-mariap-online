@@ -103,6 +103,53 @@ export interface PaymentIntentDTO {
   integritySignature: string;
 }
 
+export type PaymentStatus =
+  | "pending"
+  | "approved"
+  | "declined"
+  | "voided"
+  | "error";
+
+export interface PaymentSummaryDTO {
+  provider: string;
+  status: PaymentStatus;
+  providerTxId: string | null;
+  amount: number;
+  currency: string;
+  updatedAt: string;
+}
+
+export interface OrderCustomerSummaryDTO {
+  id: string | null;
+  fullName: string;
+  email: string | null;
+  phone: string | null;
+  kind: "registered" | "guest";
+}
+
+export interface OrderListItemDTO {
+  id: string;
+  reference: string;
+  status: OrderStatus;
+  customer: OrderCustomerSummaryDTO;
+  payment: PaymentSummaryDTO;
+  total: number;
+  createdAt: string;
+}
+
+export interface OrderPageDTO {
+  items: OrderListItemDTO[];
+  total: number;
+  page: number;
+  pageSize: number;
+}
+
+export interface OrderAdminDTO extends OrderDTO {
+  customer: OrderCustomerSummaryDTO;
+  payment: PaymentSummaryDTO;
+  allowedNextStatuses: OrderStatus[];
+}
+
 export type ServiceStatus = 'draft' | 'published' | 'archived';
 
 export interface ServiceDTO {
