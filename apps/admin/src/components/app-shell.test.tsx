@@ -72,4 +72,26 @@ describe("AppShell navigation", () => {
     expect(screen.getByRole("link", { name: "Citas" })).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "Productos" })).not.toBeInTheDocument();
   });
+
+  it("shows Citas to the specialist role without a profile", () => {
+    renderShell({
+      ...adminUser,
+      role: { id: "specialist", name: "specialist" },
+      specialist: null,
+      permissions: [],
+    });
+
+    expect(screen.getByRole("link", { name: "Citas" })).toBeInTheDocument();
+  });
+
+  it("does not show Citas to a non-specialist profile without permission", () => {
+    renderShell({
+      ...adminUser,
+      role: { id: "finance", name: "finance" },
+      specialist: { id: "specialist-1" },
+      permissions: [],
+    });
+
+    expect(screen.queryByRole("link", { name: "Citas" })).not.toBeInTheDocument();
+  });
 });

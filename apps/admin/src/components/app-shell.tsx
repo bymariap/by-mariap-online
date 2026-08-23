@@ -16,6 +16,7 @@ interface NavItem {
 const hasPermission = (u: Me, permission: string) =>
   u.permissions.includes("*") || u.permissions.includes(permission);
 const hasSpecialistProfile = (u: Me) => Boolean(u.specialist);
+const isSpecialistRole = (u: Me) => u.role.name === "specialist";
 
 const nav: NavItem[] = [
   { to: "/products", label: "Productos", visible: (u) => hasPermission(u, "products:read") },
@@ -35,7 +36,7 @@ const nav: NavItem[] = [
   {
     to: "/citas",
     label: "Citas",
-    visible: (u) => hasPermission(u, "appointments:read") || hasSpecialistProfile(u),
+    visible: (u) => hasPermission(u, "appointments:read") || isSpecialistRole(u),
   },
 ];
 
