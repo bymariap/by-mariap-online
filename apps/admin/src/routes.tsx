@@ -11,6 +11,14 @@ import { ServicesPage } from "@/features/services/services-page";
 import { AvailabilityPage } from "@/features/availability/availability-page";
 import { AppointmentsPage } from "@/features/appointments/appointments-page";
 
+function OrdersPagePlaceholder() {
+  return <h1 className="text-2xl font-semibold">Pedidos</h1>;
+}
+
+function OrderDetailPagePlaceholder() {
+  return <h1 className="text-2xl font-semibold">Detalle del pedido</h1>;
+}
+
 export const router: ReturnType<typeof createBrowserRouter> =
   createBrowserRouter([
     { path: "/login", element: <LoginPage /> },
@@ -30,6 +38,8 @@ export const router: ReturnType<typeof createBrowserRouter> =
             { path: "/services", element: <ServicesPage /> },
             { path: "/mi-agenda", element: <AvailabilityPage /> },
             { path: "/citas", element: <AppointmentsPage /> },
+            { path: "/pedidos", element: <OrdersPagePlaceholder /> },
+            { path: "/pedidos/:id", element: <OrderDetailPagePlaceholder /> },
           ],
         },
       ],

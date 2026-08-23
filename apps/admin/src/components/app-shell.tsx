@@ -13,24 +13,29 @@ interface NavItem {
   visible: (user: Me) => boolean;
 }
 
-const isAdmin = (u: Me) => u.role.name === "admin";
+const hasPermission = (u: Me, permission: string) =>
+  u.permissions.includes("*") || u.permissions.includes(permission);
 const hasSpecialistProfile = (u: Me) => Boolean(u.specialist);
-const isSpecialistRole = (u: Me) => u.role.name === "specialist";
 
 const nav: NavItem[] = [
-  { to: "/products", label: "Productos", visible: isAdmin },
-  { to: "/categories", label: "Categorías", visible: isAdmin },
-  { to: "/users", label: "Usuarios", visible: isAdmin },
-  { to: "/specialists", label: "Especialistas", visible: isAdmin },
-  { to: "/services", label: "Servicios", visible: isAdmin },
+  { to: "/products", label: "Productos", visible: (u) => hasPermission(u, "products:read") },
+  { to: "/categories", label: "Categorías", visible: (u) => hasPermission(u, "products:read") },
+  { to: "/users", label: "Usuarios", visible: (u) => hasPermission(u, "users:read") },
+  { to: "/specialists", label: "Especialistas", visible: (u) => hasPermission(u, "users:read") },
+  { to: "/services", label: "Servicios", visible: (u) => hasPermission(u, "services:read") },
+  { to: "/pedidos", label: "Pedidos", visible: (u) => hasPermission(u, "orders:read") },
   // "Mi agenda": specialists manage their own; admins manage any specialist's
   // agenda via the in-page selector, even without a profile of their own.
-  { to: "/mi-agenda", label: "Mi agenda", visible: (u) => isAdmin(u) || hasSpecialistProfile(u) },
+  {
+    to: "/mi-agenda",
+    label: "Mi agenda",
+    visible: (u) => hasPermission(u, "availability:read") || hasSpecialistProfile(u),
+  },
   // Admin sees all appointments; a specialist sees their own.
   {
     to: "/citas",
     label: "Citas",
-    visible: (u) => isAdmin(u) || isSpecialistRole(u),
+    visible: (u) => hasPermission(u, "appointments:read") || hasSpecialistProfile(u),
   },
 ];
 
@@ -38,9 +43,7 @@ export function AppShell() {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
-  // TEMP: menú sin restricción por rol para pruebas locales. Revertir antes de commitear.
-  // const visibleNav = user ? nav.filter((n) => n.visible(user)) : [];
-  const visibleNav = nav;
+  const visibleNav = user ? nav.filter((n) => n.visible(user)) : [];
 
   async function handleLogout() {
     await logout();
