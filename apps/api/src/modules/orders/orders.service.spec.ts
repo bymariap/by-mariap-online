@@ -428,6 +428,21 @@ describe("OrdersService.listAdmin", () => {
     expect(prisma.order.count).toHaveBeenCalledWith({ where });
     expect(prisma.$transaction).toHaveBeenCalledWith(expect.any(Array));
   });
+
+  it("escapes ILIKE wildcards so guest-name searches retain literal contains semantics", async () => {
+    (prisma.$transaction as any).mockResolvedValueOnce([[], 0]);
+    (prisma.$queryRaw as any).mockResolvedValueOnce([]);
+
+    await svc.listAdmin({ search: "50%_\\off" } as any);
+
+    expect((prisma.$queryRaw as jest.Mock).mock.calls[0][0]).toMatchObject({
+      strings: expect.arrayContaining([
+        expect.stringContaining("ILIKE"),
+        expect.stringContaining("ESCAPE '\\'"),
+      ]),
+      values: ["%50\\%\\_\\\\off%"],
+    });
+  });
 });
 
 describe("OrdersService.findAdminById", () => {

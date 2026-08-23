@@ -301,11 +301,12 @@ export class OrdersService {
   }
 
   private async findGuestFullNameOrderIds(search: string): Promise<string[]> {
+    const literalPattern = `%${search.replace(/[\\%_]/g, "\\$&")}%`;
     const rows = await this.prisma.$queryRaw<{ id: string }[]>(Prisma.sql`
       SELECT "id"
       FROM "Order"
       WHERE "customerId" IS NULL
-        AND "shippingAddress" ->> 'fullName' ILIKE ${`%${search}%`}
+        AND "shippingAddress" ->> 'fullName' ILIKE ${literalPattern} ESCAPE '\\'
     `);
     return rows.map((row) => row.id);
   }
