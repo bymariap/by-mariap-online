@@ -15,6 +15,7 @@ import { ShippingService } from "../shipping/shipping.service";
 import { CreateOrderDto } from "./dto/create-order.dto";
 import type { AuthUser } from "../../common/types/auth-user";
 import { OrderStatus } from "@prisma/client";
+import { hashGuestAccessToken } from "./order-access";
 
 @Injectable()
 export class OrdersService {
@@ -78,6 +79,9 @@ export class OrdersService {
           customerId: owner.userId,
           guestEmail: owner.userId ? null : dto.guestEmail!,
           guestPhone: owner.userId ? null : dto.guestPhone!,
+          guestAccessTokenHash: owner.userId
+            ? null
+            : hashGuestAccessToken(owner.guestToken!),
           subtotal,
           shippingCost,
           total,

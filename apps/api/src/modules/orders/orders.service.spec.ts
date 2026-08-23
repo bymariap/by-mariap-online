@@ -4,6 +4,7 @@ import { PrismaService } from "../../prisma/prisma.service";
 import { CartService } from "../cart/cart.service";
 import { ShippingService } from "../shipping/shipping.service";
 import { OrdersService } from "./orders.service";
+import { hashGuestAccessToken } from "./order-access";
 
 const prisma = mockDeep<PrismaService>();
 const cart = mockDeep<CartService>();
@@ -56,34 +57,33 @@ describe("OrdersService.createFromCart", () => {
     (prisma.product as any).findMany.mockResolvedValueOnce([
       { id: "p1", stockQuantity: 5, name: "X", priceCop: 50000 },
     ]);
+    const orderCreate = jest.fn().mockResolvedValueOnce({
+      id: "o1",
+      reference: "BMR-…",
+      status: "pending",
+      customerId: "u1",
+      guestEmail: null,
+      guestPhone: null,
+      subtotal: 100000,
+      shippingCost: 10000,
+      total: 110000,
+      shippingAddress: dto.shippingAddress,
+      shippingMethod: "Z",
+      items: [
+        {
+          id: "oi1",
+          productId: "p1",
+          nameSnapshot: "X",
+          quantity: 2,
+          unitPriceSnapshot: 50000,
+        },
+      ],
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
     (prisma.$transaction as any).mockImplementationOnce(async (fn: any) =>
       fn({
-        order: {
-          create: jest.fn().mockResolvedValueOnce({
-            id: "o1",
-            reference: "BMR-…",
-            status: "pending",
-            customerId: "u1",
-            guestEmail: null,
-            guestPhone: null,
-            subtotal: 100000,
-            shippingCost: 10000,
-            total: 110000,
-            shippingAddress: dto.shippingAddress,
-            shippingMethod: "Z",
-            items: [
-              {
-                id: "oi1",
-                productId: "p1",
-                nameSnapshot: "X",
-                quantity: 2,
-                unitPriceSnapshot: 50000,
-              },
-            ],
-            createdAt: new Date(),
-            updatedAt: new Date(),
-          }),
-        },
+        order: { create: orderCreate },
         payment: { create: jest.fn().mockResolvedValueOnce({}) },
         cartItem: { deleteMany: jest.fn().mockResolvedValueOnce({}) },
       }),
@@ -97,6 +97,80 @@ describe("OrdersService.createFromCart", () => {
     expect(out.shippingCost).toBe(10000);
     expect(out.total).toBe(110000);
     expect(out.status).toBe("pending");
+    expect(orderCreate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ guestAccessTokenHash: null }),
+      }),
+    );
+  });
+
+  it("stores a hash of the guest token instead of the raw token", async () => {
+    const guestDto = {
+      ...dto,
+      guestEmail: "guest@example.com",
+      guestPhone: "3000000000",
+    };
+    cart.getForGuest.mockResolvedValueOnce({
+      id: "c1",
+      items: [
+        {
+          id: "ci1",
+          productId: "p1",
+          productName: "X",
+          productSlug: "x",
+          productImageUrl: null,
+          quantity: 1,
+          unitPriceSnapshot: 50000,
+          lineTotal: 50000,
+        },
+      ],
+      subtotal: 50000,
+    } as any);
+    shipping.findById.mockResolvedValueOnce({
+      id: "z1",
+      name: "Z",
+      cities: [],
+      priceCop: 10000,
+      isPickup: false,
+      createdAt: new Date(),
+    } as any);
+    (prisma.product as any).findMany.mockResolvedValueOnce([
+      { id: "p1", stockQuantity: 5, name: "X", priceCop: 50000 },
+    ]);
+    const orderCreate = jest.fn().mockResolvedValueOnce({
+      id: "o1",
+      reference: "BMR-GUEST",
+      status: "pending",
+      customerId: null,
+      guestEmail: guestDto.guestEmail,
+      guestPhone: guestDto.guestPhone,
+      subtotal: 50000,
+      shippingCost: 10000,
+      total: 60000,
+      shippingAddress: dto.shippingAddress,
+      shippingMethod: "Z",
+      items: [],
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    (prisma.$transaction as any).mockImplementationOnce(async (fn: any) =>
+      fn({
+        order: { create: orderCreate },
+        payment: { create: jest.fn().mockResolvedValueOnce({}) },
+        cartItem: { deleteMany: jest.fn().mockResolvedValueOnce({}) },
+      }),
+    );
+
+    await svc.createFromCart(
+      { userId: null, guestToken: "guest-token-1" },
+      guestDto,
+    );
+
+    const createData = orderCreate.mock.calls[0][0].data;
+    expect(createData.guestAccessTokenHash).toBe(
+      hashGuestAccessToken("guest-token-1"),
+    );
+    expect(JSON.stringify(createData)).not.toContain("guest-token-1");
   });
 
   it("rejects empty cart", async () => {
