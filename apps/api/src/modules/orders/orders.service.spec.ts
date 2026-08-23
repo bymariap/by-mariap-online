@@ -336,24 +336,48 @@ describe("OrdersService buyer access", () => {
   };
 
   it("returns an order by reference to its authenticated owner", async () => {
-    (prisma.order as any).findUnique.mockResolvedValueOnce(buyerOrder);
+    (prisma.order as any).findUnique
+      .mockResolvedValueOnce({
+        customerId: "u1",
+        guestAccessTokenHash: null,
+      })
+      .mockResolvedValueOnce(buyerOrder);
 
     const out = await svc.findByReference("BMR-1", { userId: "u1" });
 
     expect(out.id).toBe("o1");
     expect(out).not.toHaveProperty("guestAccessTokenHash");
+    expect(prisma.order.findUnique).toHaveBeenNthCalledWith(1, {
+      where: { reference: "BMR-1" },
+      select: { customerId: true, guestAccessTokenHash: true },
+    });
+    expect(prisma.order.findUnique).toHaveBeenNthCalledWith(2, {
+      where: { reference: "BMR-1" },
+      include: { items: true },
+    });
   });
 
   it("hides an order by reference from another user", async () => {
-    (prisma.order as any).findUnique.mockResolvedValueOnce(buyerOrder);
+    (prisma.order as any).findUnique.mockResolvedValueOnce({
+      customerId: "u1",
+      guestAccessTokenHash: null,
+    });
 
     await expect(
       svc.findByReference("BMR-1", { userId: "u2" }),
     ).rejects.toBeInstanceOf(NotFoundException);
+    expect(prisma.order.findUnique).toHaveBeenCalledTimes(1);
+    expect(prisma.order.findUnique).toHaveBeenCalledWith({
+      where: { reference: "BMR-1" },
+      select: { customerId: true, guestAccessTokenHash: true },
+    });
   });
 
   it("returns a guest order only when the cookie token matches", async () => {
     (prisma.order as any).findUnique.mockResolvedValueOnce({
+      customerId: null,
+      guestAccessTokenHash: hashGuestAccessToken("guest-token-1"),
+    }).mockResolvedValueOnce({
       ...buyerOrder,
       customerId: null,
       guestEmail: "guest@example.com",
@@ -373,7 +397,6 @@ describe("OrdersService buyer access", () => {
     ["a historical order without a hash", "guest-token-1", null],
   ])("hides a guest order for %s", async (_case, guestToken, storedHash) => {
     (prisma.order as any).findUnique.mockResolvedValueOnce({
-      ...buyerOrder,
       customerId: null,
       guestAccessTokenHash: storedHash,
     });
@@ -381,19 +404,41 @@ describe("OrdersService buyer access", () => {
     await expect(
       svc.findByReference("BMR-1", { guestToken }),
     ).rejects.toBeInstanceOf(NotFoundException);
+    expect(prisma.order.findUnique).toHaveBeenCalledTimes(1);
   });
 
   it("returns an order by id only to the authenticated owner", async () => {
-    (prisma.order as any).findUnique.mockResolvedValueOnce(buyerOrder);
+    (prisma.order as any).findUnique
+      .mockResolvedValueOnce({
+        customerId: "u1",
+        guestAccessTokenHash: null,
+      })
+      .mockResolvedValueOnce(buyerOrder);
     const out = await svc.findMineById("o1", "u1");
     expect(out.id).toBe("o1");
+    expect(prisma.order.findUnique).toHaveBeenNthCalledWith(1, {
+      where: { id: "o1" },
+      select: { customerId: true, guestAccessTokenHash: true },
+    });
+    expect(prisma.order.findUnique).toHaveBeenNthCalledWith(2, {
+      where: { id: "o1" },
+      include: { items: true },
+    });
   });
 
   it("hides an order id from another authenticated user", async () => {
-    (prisma.order as any).findUnique.mockResolvedValueOnce(buyerOrder);
+    (prisma.order as any).findUnique.mockResolvedValueOnce({
+      customerId: "u1",
+      guestAccessTokenHash: null,
+    });
     await expect(svc.findMineById("o1", "u2")).rejects.toBeInstanceOf(
       NotFoundException,
     );
+    expect(prisma.order.findUnique).toHaveBeenCalledTimes(1);
+    expect(prisma.order.findUnique).toHaveBeenCalledWith({
+      where: { id: "o1" },
+      select: { customerId: true, guestAccessTokenHash: true },
+    });
   });
 });
 

@@ -143,21 +143,11 @@ export class OrdersService {
   }
 
   async findByReference(reference: string, buyer: OrderBuyer) {
-    const order = await this.prisma.order.findUnique({
-      where: { reference },
-      include: { items: true },
-    });
-    this.assertBuyerAccess(order, buyer);
-    return this.shape(order);
+    return this.findBuyerOrder({ reference }, buyer);
   }
 
   async findMineById(id: string, userId: string) {
-    const order = await this.prisma.order.findUnique({
-      where: { id },
-      include: { items: true },
-    });
-    this.assertBuyerAccess(order, { userId });
-    return this.shape(order);
+    return this.findBuyerOrder({ id }, { userId });
   }
 
   async listForUser(userId: string) {
@@ -217,6 +207,24 @@ export class OrdersService {
       createdAt: order.createdAt,
       updatedAt: order.updatedAt,
     };
+  }
+
+  private async findBuyerOrder(
+    where: Prisma.OrderWhereUniqueInput,
+    buyer: OrderBuyer,
+  ) {
+    const ownership = await this.prisma.order.findUnique({
+      where,
+      select: { customerId: true, guestAccessTokenHash: true },
+    });
+    this.assertBuyerAccess(ownership, buyer);
+
+    const order = await this.prisma.order.findUnique({
+      where,
+      include: { items: true },
+    });
+    if (!order) throw new NotFoundException();
+    return this.shape(order);
   }
 
   private assertBuyerAccess(

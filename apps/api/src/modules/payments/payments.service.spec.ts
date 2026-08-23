@@ -93,14 +93,20 @@ describe("PaymentsService.createIntent", () => {
     await expect(
       svc.createIntent("BMR-1", { userId: "u1" }),
     ).rejects.toBeInstanceOf(BadRequestException);
+    expect(wompi.buildIntent).not.toHaveBeenCalled();
   });
 
-  it("preserves the hidden 404 when ownership fails", async () => {
+  it.each([
+    ["a foreign authenticated user", { userId: "u2" }],
+    ["a guest with a different token", { guestToken: "wrong-token" }],
+    ["a missing order", { userId: "u1" }],
+  ])("does not build an intent for %s", async (_case, buyer) => {
     orders.findByReference.mockRejectedValueOnce(new NotFoundException());
 
-    await expect(
-      svc.createIntent("BMR-X", { guestToken: "wrong-token" }),
-    ).rejects.toBeInstanceOf(NotFoundException);
+    await expect(svc.createIntent("BMR-X", buyer)).rejects.toBeInstanceOf(
+      NotFoundException,
+    );
+    expect(orders.findByReference).toHaveBeenCalledWith("BMR-X", buyer);
     expect(wompi.buildIntent).not.toHaveBeenCalled();
   });
 

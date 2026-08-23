@@ -310,7 +310,7 @@ model Appointment {
   specialist      Specialist        @relation(fields: [specialistId], references: [id])
   serviceId       String
   service         Service           @relation(fields: [serviceId], references: [id])
-  scheduledAt     DateTime // UTC instant
+  scheduledAt     DateTime          // UTC instant
   durationMinutes Int
   status          AppointmentStatus @default(scheduled)
   notes           String?
