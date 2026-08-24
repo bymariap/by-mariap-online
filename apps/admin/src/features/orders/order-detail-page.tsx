@@ -7,6 +7,7 @@ import { formatCop } from "@/lib/utils";
 import { ordersApi } from "./api";
 import { OrderProgress } from "./order-progress";
 import { OrderStatusBadge } from "./order-status-badge";
+import { useAuth } from "@/features/auth/auth-context";
 
 const transitionActions: Partial<Record<OrderStatus, { label: string }>> = {
   preparing: { label: "Marcar en preparación" },
@@ -65,6 +66,9 @@ function DeliverySummary({ order }: { order: OrderAdminDTO }) {
 
 function PaymentSummary({ order }: { order: OrderAdminDTO }) {
   const payment = order.payment;
+  if (!payment) {
+    return <section className="space-y-3 rounded-md border border-border p-4" aria-labelledby="payment-heading"><h2 className="font-semibold" id="payment-heading">Pago</h2><p className="text-sm text-muted-foreground">Pago no disponible.</p></section>;
+  }
   return <section className="space-y-3 rounded-md border border-border p-4" aria-labelledby="payment-heading"><h2 className="font-semibold" id="payment-heading">Pago</h2><dl className="space-y-2 text-sm"><SummaryRow label="Proveedor" value={payment.provider === "wompi" ? "Wompi" : payment.provider} /><SummaryRow label="Estado" value={paymentLabels[payment.status]} /><SummaryRow label="Monto" value={formatCop(payment.amount)} /><SummaryRow label="Actualizado" value={dateFormatter.format(new Date(payment.updatedAt))} />{payment.providerTxId && <SummaryRow label="Transacción" value={payment.providerTxId} />}</dl></section>;
 }
 
@@ -76,6 +80,7 @@ export function OrderDetailPage() {
   const { id } = useParams();
   const location = useLocation();
   const queryClient = useQueryClient();
+  const { user } = useAuth();
   const [message, setMessage] = useState<string | null>(null);
   const backTo = safeBackTo(location.state);
   const detail = useQuery({ queryKey: ["order", id], queryFn: () => ordersApi.get(id!), enabled: Boolean(id), retry: false });
@@ -94,6 +99,10 @@ export function OrderDetailPage() {
         void detail.refetch();
         return;
       }
+      if (getStatus(error) === 403) {
+        setMessage("No tienes permiso para actualizar el estado del pedido.");
+        return;
+      }
       setMessage("No pudimos actualizar el pedido. Inténtalo de nuevo.");
       void detail.refetch();
     },
@@ -107,5 +116,6 @@ export function OrderDetailPage() {
   const order = detail.data;
   const allowedStatus = order.allowedNextStatuses.length === 1 ? order.allowedNextStatuses[0] : undefined;
   const action = allowedStatus ? transitionActions[allowedStatus] : undefined;
-  return <div className="space-y-6"><Link className="inline-flex min-h-11 items-center rounded-md px-3 text-sm font-medium underline underline-offset-4 hover:bg-muted focus:outline-none focus:ring-2 focus:ring-primary/30" to={backTo}>Volver al listado</Link><header className="space-y-3 border-b border-border pb-5"><div className="flex flex-wrap items-start justify-between gap-3"><div><h1 className="text-2xl font-semibold">Pedido {order.reference}</h1><p className="mt-1 text-sm text-muted-foreground">Registrado el {dateFormatter.format(new Date(order.createdAt))}</p></div><OrderStatusBadge status={order.status} /></div><OrderProgress status={order.status} /></header><div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(280px,360px)]"><ProductsAndTotals order={order} /><aside className="space-y-4"><CustomerSummary order={order} /><DeliverySummary order={order} /><PaymentSummary order={order} /></aside></div><section className="rounded-md border border-border p-4" aria-labelledby="fulfillment-heading"><div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="font-semibold" id="fulfillment-heading">Gestión de entrega</h2><p className="mt-1 text-sm text-muted-foreground">Las acciones disponibles dependen del estado actual confirmado por el sistema.</p></div>{action && allowedStatus && <Button disabled={updateStatus.isPending} onClick={() => updateStatus.mutate(allowedStatus)}>{action.label}</Button>}</div>{message && <p className="mt-3 text-sm" role="status" aria-live="polite">{message}</p>}</section></div>;
+  const canManageFulfillment = Boolean(user && (user.permissions.includes("*") || user.permissions.includes("orders:write:status")));
+  return <div className="space-y-6"><Link className="inline-flex min-h-11 items-center rounded-md px-3 text-sm font-medium underline underline-offset-4 hover:bg-muted focus:outline-none focus:ring-2 focus:ring-primary/30" to={backTo}>Volver al listado</Link><header className="space-y-3 border-b border-border pb-5"><div className="flex flex-wrap items-start justify-between gap-3"><div><h1 className="text-2xl font-semibold">Pedido {order.reference}</h1><p className="mt-1 text-sm text-muted-foreground">Registrado el {dateFormatter.format(new Date(order.createdAt))}</p></div><OrderStatusBadge status={order.status} /></div><OrderProgress status={order.status} /></header><div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(280px,360px)]"><ProductsAndTotals order={order} /><aside className="space-y-4"><CustomerSummary order={order} /><DeliverySummary order={order} /><PaymentSummary order={order} /></aside></div><section className="rounded-md border border-border p-4" aria-labelledby="fulfillment-heading"><div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="font-semibold" id="fulfillment-heading">Gestión de entrega</h2><p className="mt-1 text-sm text-muted-foreground">Las acciones disponibles dependen del estado actual confirmado por el sistema.</p></div>{canManageFulfillment && action && allowedStatus && <Button disabled={updateStatus.isPending} onClick={() => updateStatus.mutate(allowedStatus)}>{action.label}</Button>}</div>{message && <p className="mt-3 text-sm" role="status" aria-live="polite">{message}</p>}</section></div>;
 }

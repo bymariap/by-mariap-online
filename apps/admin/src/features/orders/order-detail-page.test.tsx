@@ -6,13 +6,17 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { OrderAdminDTO } from "@bymariap/types";
 import { OrderDetailPage } from "@/features/orders/order-detail-page";
 import { ordersApi } from "@/features/orders/api";
+import { useAuth } from "@/features/auth/auth-context";
 
 vi.mock("@/features/orders/api", () => ({
   ordersApi: { get: vi.fn(), setStatus: vi.fn() },
 }));
 
+vi.mock("@/features/auth/auth-context", () => ({ useAuth: vi.fn() }));
+
 const getOrder = vi.mocked(ordersApi.get);
 const setStatus = vi.mocked(ordersApi.setStatus);
+const mockedUseAuth = vi.mocked(useAuth);
 
 const order: OrderAdminDTO = {
   id: "order-1",
@@ -60,6 +64,12 @@ describe("OrderDetailPage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     getOrder.mockResolvedValue(order);
+    mockedUseAuth.mockReturnValue({
+      user: { id: "operator-1", email: "operator@example.com", fullName: "Operadora", phone: null, role: { id: "ops", name: "operations" }, specialist: null, permissions: ["orders:read", "orders:write:status"] },
+      loading: false,
+      login: vi.fn(),
+      logout: vi.fn(),
+    });
   });
 
   it("muestra datos operativos reales, totales y progreso sin fechas inventadas", async () => {
@@ -209,5 +219,37 @@ describe("OrderDetailPage", () => {
     expect(await screen.findByText("Transacción")).toBeInTheDocument();
     expect(screen.getByText("12345")).toBeInTheDocument();
     expect(screen.queryByText("secret-payment-payload")).not.toBeInTheDocument();
+  });
+
+  it("tolera un pago ausente sin intentar leer sus campos", async () => {
+    getOrder.mockResolvedValueOnce({ ...order, payment: null } as unknown as OrderAdminDTO);
+    renderPage();
+    expect(await screen.findByText("Pago no disponible.")).toBeInTheDocument();
+    expect(screen.queryByText("Wompi")).not.toBeInTheDocument();
+  });
+
+  it("oculta la transición a quien solo puede leer y explica el 403 de mutación", async () => {
+    mockedUseAuth.mockReturnValue({
+      user: { id: "reader-1", email: "reader@example.com", fullName: "Consulta", phone: null, role: { id: "reader", name: "reader" }, specialist: null, permissions: ["orders:read"] },
+      loading: false,
+      login: vi.fn(),
+      logout: vi.fn(),
+    });
+    renderPage();
+    await screen.findByText("Gestión de entrega");
+    expect(screen.queryByRole("button", { name: "Marcar en preparación" })).not.toBeInTheDocument();
+
+    mockedUseAuth.mockReturnValue({
+      user: { id: "writer-1", email: "writer@example.com", fullName: "Operadora", phone: null, role: { id: "ops", name: "operations" }, specialist: null, permissions: ["orders:write:status"] },
+      loading: false,
+      login: vi.fn(),
+      logout: vi.fn(),
+    });
+    setStatus.mockRejectedValueOnce({ status: 403 });
+    const user = userEvent.setup();
+    const privileged = renderPage();
+    await user.click(await screen.findByRole("button", { name: "Marcar en preparación" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("No tienes permiso para actualizar el estado del pedido.");
+    privileged.unmount();
   });
 });
