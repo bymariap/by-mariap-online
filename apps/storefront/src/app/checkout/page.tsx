@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
@@ -39,6 +39,8 @@ export default function CheckoutPage() {
   const router = useRouter();
   const cart = useCart();
   const me = useMe();
+  const [pendingOrderReference, setPendingOrderReference] = useState<string | null>(null);
+  const [isRetryingPayment, setIsRetryingPayment] = useState(false);
   const form = useForm<FormValues>({
     resolver: zodResolver(schema),
     defaultValues: {
@@ -79,6 +81,48 @@ export default function CheckoutPage() {
   const shippingCost = selectedZone?.priceCop ?? 0;
   const total = (cart.data?.subtotal ?? 0) + shippingCost;
 
+  function redirectToWompi(intent: PaymentIntentDTO, reference: string) {
+    const siteUrl = process.env.NEXT_PUBLIC_SITE_URL ?? window.location.origin;
+    const redirectUrl = `${siteUrl}/checkout/confirmacion?id=${reference}`;
+    window.location.href = buildWompiRedirectUrl(intent, redirectUrl);
+  }
+
+  async function recoverPayment(reference: string) {
+    setPendingOrderReference(reference);
+    try {
+      const currentOrder = await api.get<OrderDTO>(endpoints.storeOrder(reference));
+      if (currentOrder.status !== "pending") {
+        setPendingOrderReference(null);
+        toast.info("El pago ya fue actualizado. Consulta el estado de tu pedido.");
+        router.push(`/checkout/confirmacion?id=${reference}`);
+        return;
+      }
+      toast.error(
+        "Tu pago sigue pendiente de confirmación. Puedes reintentar el pago con esta misma orden.",
+      );
+    } catch {
+      toast.error(
+        "No pudimos consultar el estado actual del pago. Puedes reintentar el pago con esta misma orden.",
+      );
+    }
+  }
+
+  async function retryPayment() {
+    if (!pendingOrderReference) return;
+
+    setIsRetryingPayment(true);
+    try {
+      const intent = await api.post<PaymentIntentDTO>(
+        endpoints.storePayIntent(pendingOrderReference),
+      );
+      redirectToWompi(intent, pendingOrderReference);
+    } catch {
+      await recoverPayment(pendingOrderReference);
+    } finally {
+      setIsRetryingPayment(false);
+    }
+  }
+
   async function onSubmit(values: FormValues) {
     let orderReference: string | null = null;
     try {
@@ -101,33 +145,15 @@ export default function CheckoutPage() {
         guestPhone: me.data ? undefined : values.guestPhone,
       });
       orderReference = order.reference;
+      setPendingOrderReference(orderReference);
       const intent = await api.post<PaymentIntentDTO>(
         endpoints.storePayIntent(order.reference),
       );
-      const siteUrl = process.env.NEXT_PUBLIC_SITE_URL ?? window.location.origin;
-      const redirectUrl = `${siteUrl}/checkout/confirmacion?id=${order.reference}`;
-      window.location.href = buildWompiRedirectUrl(intent, redirectUrl);
+      redirectToWompi(intent, order.reference);
     } catch (e: unknown) {
-      if (e instanceof ApiError && e.status === 400 && orderReference) {
-        try {
-          const currentOrder = await api.get<OrderDTO>(
-            endpoints.storeOrder(orderReference),
-          );
-          if (currentOrder.status !== "pending") {
-            toast.info("El pago ya fue actualizado. Consulta el estado de tu pedido.");
-            router.push(`/checkout/confirmacion?id=${orderReference}`);
-            return;
-          }
-          toast.error(
-            "Tu pago sigue pendiente de confirmación. Espera unos segundos e inténtalo de nuevo.",
-          );
-          return;
-        } catch {
-          toast.error(
-            "No pudimos consultar el estado actual del pago. Espera unos segundos e inténtalo de nuevo.",
-          );
-          return;
-        }
+      if (orderReference) {
+        await recoverPayment(orderReference);
+        return;
       }
       if (e instanceof ApiError && (e.body as { code?: string })?.code === "OUT_OF_STOCK") {
         toast.error("Uno de los productos quedó sin stock. Revisa tu carrito.");
@@ -151,7 +177,11 @@ export default function CheckoutPage() {
       <div className="flex flex-col lg:flex-row gap-10 items-start">
         {/* ── Form ── */}
         <form
-          onSubmit={form.handleSubmit(onSubmit)}
+          onSubmit={
+            pendingOrderReference
+              ? (event) => event.preventDefault()
+              : form.handleSubmit(onSubmit)
+          }
           className="flex-1 space-y-8"
         >
           {/* Section 1 — Identificación y entrega */}
@@ -276,14 +306,38 @@ export default function CheckoutPage() {
             )}
           </section>
 
-          <button
-            type="submit"
-            disabled={form.formState.isSubmitting}
-            aria-busy={form.formState.isSubmitting}
-            className="w-full h-12 rounded-full bg-primary text-primary-foreground font-body text-sm font-medium uppercase tracking-widest hover:opacity-90 transition-opacity disabled:opacity-50"
-          >
-            {form.formState.isSubmitting ? "Procesando…" : "Pagar con Wompi"}
-          </button>
+          {pendingOrderReference ? (
+            <section
+              role="alert"
+              aria-live="assertive"
+              className="rounded-xl bg-muted p-5 space-y-3"
+            >
+              <p className="text-sm font-body font-medium text-foreground">
+                Estamos verificando la confirmación de tu pago.
+              </p>
+              <p className="text-xs font-body text-muted-foreground">
+                Referencia de pedido: {pendingOrderReference}
+              </p>
+              <button
+                type="button"
+                onClick={retryPayment}
+                disabled={isRetryingPayment}
+                aria-busy={isRetryingPayment}
+                className="w-full h-12 rounded-full bg-primary text-primary-foreground font-body text-sm font-medium uppercase tracking-widest hover:opacity-90 transition-opacity disabled:opacity-50"
+              >
+                {isRetryingPayment ? "Reintentando…" : "Reintentar pago"}
+              </button>
+            </section>
+          ) : (
+            <button
+              type="submit"
+              disabled={form.formState.isSubmitting}
+              aria-busy={form.formState.isSubmitting}
+              className="w-full h-12 rounded-full bg-primary text-primary-foreground font-body text-sm font-medium uppercase tracking-widest hover:opacity-90 transition-opacity disabled:opacity-50"
+            >
+              {form.formState.isSubmitting ? "Procesando…" : "Pagar con Wompi"}
+            </button>
+          )}
         </form>
 
         {/* ── Order summary ── */}

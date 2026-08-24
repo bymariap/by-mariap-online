@@ -113,4 +113,62 @@ describe("CheckoutPage", () => {
     expect(buildWompiRedirectUrl).not.toHaveBeenCalled();
     expect(routerPush).toHaveBeenCalledWith("/checkout/confirmacion?id=ORDER-123");
   });
+
+  it("reintenta solo el intent de una orden que sigue pendiente", async () => {
+    const user = userEvent.setup();
+    apiPost.mockReset();
+    apiPost
+      .mockResolvedValueOnce({ id: "order-1", reference: "ORDER-123" })
+      .mockRejectedValueOnce(new ApiError(400, null, "La orden sigue pendiente"))
+      .mockResolvedValueOnce({
+        reference: "ORDER-123",
+        amountInCents: 9200000,
+        currency: "COP",
+        publicKey: "pub_test",
+        integritySignature: "signed-by-backend",
+      });
+    apiGet.mockReset();
+    apiGet
+      .mockResolvedValueOnce([
+        { id: "zone-1", name: "Medellín", priceCop: 12000, isPickup: false },
+      ])
+      .mockResolvedValueOnce({ status: "pending" });
+    renderPage();
+
+    await user.clear(screen.getByLabelText("Dirección"));
+    await user.type(screen.getByLabelText("Dirección"), "Calle 10 # 20-30");
+    await user.click(await screen.findByRole("radio", { name: /medellín/i }));
+    await user.click(screen.getByRole("button", { name: "Pagar con Wompi" }));
+    await user.click(await screen.findByRole("button", { name: "Reintentar pago" }));
+
+    await waitFor(() => {
+      expect(apiPost).toHaveBeenCalledWith("/store/payments/intent/ORDER-123");
+    });
+    expect(apiPost.mock.calls.filter(([path]) => path === "/store/orders")).toHaveLength(1);
+    expect(apiPost.mock.calls.filter(([path]) => path === "/store/payments/intent/ORDER-123")).toHaveLength(2);
+  });
+
+  it("conserva la referencia y la recuperación cuando falla la consulta tras un error del intent", async () => {
+    const user = userEvent.setup();
+    apiPost.mockReset();
+    apiPost
+      .mockResolvedValueOnce({ id: "order-1", reference: "ORDER-123" })
+      .mockRejectedValueOnce(new Error("Network error"));
+    apiGet.mockReset();
+    apiGet
+      .mockResolvedValueOnce([
+        { id: "zone-1", name: "Medellín", priceCop: 12000, isPickup: false },
+      ])
+      .mockRejectedValueOnce(new Error("Offline"));
+    renderPage();
+
+    await user.clear(screen.getByLabelText("Dirección"));
+    await user.type(screen.getByLabelText("Dirección"), "Calle 10 # 20-30");
+    await user.click(await screen.findByRole("radio", { name: /medellín/i }));
+    await user.click(screen.getByRole("button", { name: "Pagar con Wompi" }));
+
+    expect(await screen.findByText("Referencia de pedido: ORDER-123")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Reintentar pago" })).toBeInTheDocument();
+    expect(apiPost.mock.calls.filter(([path]) => path === "/store/orders")).toHaveLength(1);
+  });
 });
