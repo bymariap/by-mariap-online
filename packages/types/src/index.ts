@@ -132,7 +132,7 @@ export interface OrderListItemDTO {
   reference: string;
   status: OrderStatus;
   customer: OrderCustomerSummaryDTO;
-  payment: PaymentSummaryDTO;
+  payment: PaymentSummaryDTO | null;
   total: number;
   createdAt: string;
 }
@@ -146,7 +146,7 @@ export interface OrderPageDTO {
 
 export interface OrderAdminDTO extends OrderDTO {
   customer: OrderCustomerSummaryDTO;
-  payment: PaymentSummaryDTO;
+  payment: PaymentSummaryDTO | null;
   allowedNextStatuses: OrderStatus[];
 }
 

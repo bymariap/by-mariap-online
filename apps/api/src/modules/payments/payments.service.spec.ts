@@ -33,6 +33,13 @@ function makeEvent(
     timestamp,
     eventSecret: "evsec",
   });
+  wompi.getTransaction.mockResolvedValue({
+    id: txId,
+    reference: ref,
+    status: status as any,
+    amount_in_cents: amountInCents,
+    currency: "COP",
+  });
   return {
     body: {
       event: "transaction.updated",
@@ -42,6 +49,7 @@ function makeEvent(
           reference: ref,
           status,
           amount_in_cents: amountInCents,
+          currency: "COP",
         },
       },
       timestamp,
@@ -151,71 +159,175 @@ describe("PaymentsService.processWebhook", () => {
 
   it("marks paid and decrements stock atomically", async () => {
     const { body, checksum } = makeEvent("APPROVED");
-    (prisma.webhookLog as any).findUnique.mockResolvedValueOnce(null);
-    (prisma.webhookLog as any).create.mockResolvedValueOnce({});
-
-    (prisma.$transaction as any).mockImplementationOnce(async (fn: any) =>
-      fn({
-        order: {
-          findUnique: jest.fn().mockResolvedValueOnce({
-            id: "o1",
-            reference: "BMR-1",
-            status: "pending",
-            items: [
-              {
-                id: "oi1",
-                productId: "p1",
-                quantity: 2,
-                unitPriceSnapshot: 50000,
-              },
-            ],
-          }),
-          update: jest.fn().mockResolvedValueOnce({}),
-        },
-        payment: { update: jest.fn().mockResolvedValueOnce({}) },
-        product: { update: jest.fn().mockResolvedValueOnce({}) },
-        webhookLog: { update: jest.fn().mockResolvedValueOnce({}) },
-      }),
-    );
+    const db = webhookDb({
+      order: {
+        id: "o1",
+        reference: "BMR-1",
+        status: "pending",
+        total: 100000,
+        items: [{ id: "oi1", productId: "p1", quantity: 2 }],
+      },
+    });
+    (prisma.$transaction as any).mockImplementationOnce(async (fn: any) => fn(db));
 
     await svc.processWebhook(body, checksum);
-    const txFn = (prisma.$transaction as jest.Mock).mock.calls[0][0];
-    expect(typeof txFn).toBe("function");
+    expect(db.$queryRaw).toHaveBeenCalled();
+    expect(db.webhookLog.update).toHaveBeenCalledWith({
+      where: {
+        provider_eventKey: { provider: "wompi", eventKey: checksum },
+      },
+      data: { processedAt: expect.any(Date) },
+    });
+    expect(db.order.updateMany).toHaveBeenCalledWith({
+      where: { id: "o1", status: { in: ["pending", "cancelled"] } },
+      data: { status: "paid" },
+    });
+    expect(db.product.update).toHaveBeenCalledTimes(1);
+    expect(db.payment.update).toHaveBeenCalledWith(expect.objectContaining({
+      where: { orderId: "o1" },
+      data: expect.objectContaining({ status: "approved", providerTxId: "tx_1" }),
+    }));
   });
 
-  it("is idempotent — second call with same checksum is no-op", async () => {
+  it("does no work when another delivery already claimed the event", async () => {
     const { body, checksum } = makeEvent("APPROVED");
-    (prisma.webhookLog as any).findUnique.mockResolvedValueOnce({
-      id: "w1",
-      processedAt: new Date(),
-    });
+    const db = webhookDb({ processedAt: new Date("2026-08-24T12:00:00.000Z") });
+    (prisma.$transaction as any).mockImplementationOnce(async (fn: any) => fn(db));
+
     await svc.processWebhook(body, checksum);
-    expect(prisma.$transaction).not.toHaveBeenCalled();
+
+    expect(db.order.findUnique).not.toHaveBeenCalled();
+    expect(db.product.update).not.toHaveBeenCalled();
   });
 
   it("maps DECLINED to cancelled order", async () => {
     const { body, checksum } = makeEvent("DECLINED");
-    (prisma.webhookLog as any).findUnique.mockResolvedValueOnce(null);
-    (prisma.webhookLog as any).create.mockResolvedValueOnce({});
-    (prisma.$transaction as any).mockImplementationOnce(async (fn: any) =>
-      fn({
-        order: {
-          findUnique: jest.fn().mockResolvedValueOnce({
-            id: "o1",
-            reference: "BMR-1",
-            status: "pending",
-            items: [],
-          }),
-          update: jest.fn().mockImplementationOnce((args: any) => {
-            expect(args.data.status).toBe("cancelled");
-            return Promise.resolve({});
-          }),
-        },
-        payment: { update: jest.fn().mockResolvedValueOnce({}) },
-        product: { update: jest.fn() },
-        webhookLog: { update: jest.fn().mockResolvedValueOnce({}) },
-      }),
-    );
+    const db = webhookDb();
+    (prisma.$transaction as any).mockImplementationOnce(async (fn: any) => fn(db));
+
     await svc.processWebhook(body, checksum);
+
+    expect(db.order.updateMany).toHaveBeenCalledWith({
+      where: { id: "o1", status: "pending" },
+      data: { status: "cancelled" },
+    });
+    expect(db.payment.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { orderId: "o1", status: { not: "approved" } },
+      data: expect.objectContaining({ status: "declined" }),
+    }));
+  });
+
+  it("lets a later APPROVED retry recover a previously cancelled order", async () => {
+    const { body, checksum } = makeEvent("APPROVED", "BMR-1", "tx_retry");
+    const db = webhookDb({
+      order: {
+        id: "o1",
+        reference: "BMR-1",
+        status: "cancelled",
+        total: 100000,
+        items: [{ id: "oi1", productId: "p1", quantity: 1 }],
+      },
+    });
+    (prisma.$transaction as any).mockImplementationOnce(async (fn: any) => fn(db));
+
+    await svc.processWebhook(body, checksum);
+
+    expect(db.order.updateMany).toHaveBeenCalledWith({
+      where: { id: "o1", status: { in: ["pending", "cancelled"] } },
+      data: { status: "paid" },
+    });
+    expect(db.product.update).toHaveBeenCalledTimes(1);
+    expect(db.payment.update).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ status: "approved", providerTxId: "tx_retry" }),
+    }));
+  });
+
+  it("does not downgrade an approved payment when a rejection arrives later", async () => {
+    const { body, checksum } = makeEvent("DECLINED", "BMR-1", "tx_declined");
+    const db = webhookDb({
+      order: { id: "o1", reference: "BMR-1", status: "paid", total: 100000, items: [] },
+    });
+    (prisma.$transaction as any).mockImplementationOnce(async (fn: any) => fn(db));
+
+    await svc.processWebhook(body, checksum);
+
+    expect(db.order.updateMany).not.toHaveBeenCalled();
+    expect(db.payment.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("uses the provider reference instead of an unsigned reference from the event body", async () => {
+    const { body, checksum } = makeEvent("APPROVED", "BMR-1", "tx_signed");
+    body.data.transaction.reference = "BMR-OTHER-SAME-AMOUNT";
+    const db = webhookDb();
+    (prisma.$transaction as any).mockImplementationOnce(async (fn: any) => fn(db));
+
+    await svc.processWebhook(body, checksum);
+
+    expect(wompi.getTransaction).toHaveBeenCalledWith("tx_signed");
+    expect(db.order.findUnique).toHaveBeenCalledWith({
+      where: { reference: "BMR-1" },
+      include: { items: true },
+    });
+  });
+
+  it.each([
+    [9999999, "COP"],
+    [10000000, "USD"],
+  ])("rejects an approved transaction whose amount or currency does not match", async (amount, currency) => {
+    const { body, checksum } = makeEvent("APPROVED", "BMR-1", `tx_${currency}`, amount);
+    body.data.transaction.currency = currency;
+    wompi.getTransaction.mockResolvedValueOnce({
+      id: `tx_${currency}`,
+      reference: "BMR-1",
+      status: "APPROVED",
+      amount_in_cents: amount,
+      currency,
+    });
+    const db = webhookDb();
+    (prisma.$transaction as any).mockImplementationOnce(async (fn: any) => fn(db));
+
+    await expect(svc.processWebhook(body, checksum)).rejects.toBeInstanceOf(
+      BadRequestException,
+    );
+    expect(db.order.updateMany).not.toHaveBeenCalled();
+    expect(db.payment.update).not.toHaveBeenCalled();
   });
 });
+
+function webhookDb(options: {
+  processedAt?: Date | null;
+  order?: {
+    id: string;
+    reference: string;
+    status: string;
+    total: number;
+    items: Array<{ id: string; productId: string; quantity: number }>;
+  };
+} = {}) {
+  const order = options.order ?? {
+    id: "o1",
+    reference: "BMR-1",
+    status: "pending",
+    total: 100000,
+    items: [],
+  };
+  return {
+    $queryRaw: jest.fn().mockResolvedValue([{ acquired: 1 }]),
+    webhookLog: {
+      findUnique: jest.fn().mockResolvedValue(
+        options.processedAt ? { processedAt: options.processedAt } : null,
+      ),
+      create: jest.fn().mockResolvedValue({ id: "w1" }),
+      update: jest.fn().mockResolvedValue({ id: "w1" }),
+    },
+    order: {
+      findUnique: jest.fn().mockResolvedValue(order),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+    },
+    payment: {
+      update: jest.fn().mockResolvedValue({}),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+    },
+    product: { update: jest.fn().mockResolvedValue({}) },
+  };
+}

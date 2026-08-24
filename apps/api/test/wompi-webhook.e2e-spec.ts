@@ -6,12 +6,17 @@ import { execSync } from "child_process";
 import { AppModule } from "../src/app.module";
 import { startTestDb } from "./helpers/db";
 import { computeEventSignature } from "../src/modules/payments/wompi.crypto";
+import {
+  WompiClient,
+  WompiTransaction,
+} from "../src/modules/payments/wompi.client";
 import { PrismaClient } from "@prisma/client";
 
 describe("Wompi webhook E2E", () => {
   let app: INestApplication;
   let prisma: PrismaClient;
   let stopDb: () => Promise<void>;
+  const providerTransactions = new Map<string, WompiTransaction>();
 
   beforeAll(async () => {
     const db = await startTestDb();
@@ -37,6 +42,13 @@ describe("Wompi webhook E2E", () => {
     const mod = await Test.createTestingModule({
       imports: [AppModule],
     }).compile();
+    jest
+      .spyOn(mod.get(WompiClient), "getTransaction")
+      .mockImplementation(async (id) => {
+        const transaction = providerTransactions.get(id);
+        if (!transaction) throw new Error(`Missing Wompi transaction ${id}`);
+        return transaction;
+      });
     app = mod.createNestApplication();
     app.use(cookieParser());
     app.useGlobalPipes(
@@ -51,6 +63,56 @@ describe("Wompi webhook E2E", () => {
     await app?.close();
     await stopDb?.();
   });
+
+  function wompiEvent(
+    reference: string,
+    status: "APPROVED" | "DECLINED",
+    txId: string,
+    amountInCents: number,
+  ) {
+    const timestamp = Math.floor(Date.now() / 1000);
+    const properties = [
+      { path: "transaction.id", value: txId },
+      { path: "transaction.status", value: status },
+      { path: "transaction.amount_in_cents", value: String(amountInCents) },
+    ];
+    const checksum = computeEventSignature({
+      properties,
+      timestamp,
+      eventSecret: "event_test",
+    });
+    providerTransactions.set(txId, {
+      id: txId,
+      reference,
+      status,
+      amount_in_cents: amountInCents,
+      currency: "COP",
+    });
+    return {
+      checksum,
+      body: {
+        event: "transaction.updated",
+        data: {
+          transaction: {
+            id: txId,
+            reference,
+            status,
+            amount_in_cents: amountInCents,
+            currency: "COP",
+          },
+        },
+        timestamp,
+        signature: { checksum, properties: properties.map((p) => p.path) },
+      },
+    };
+  }
+
+  function postWompiEvent(event: ReturnType<typeof wompiEvent>) {
+    return request(app.getHttpServer())
+      .post("/webhooks/wompi")
+      .set("X-Event-Checksum", event.checksum)
+      .send(event.body);
+  }
 
   it("full flow: add to cart → create order → webhook APPROVED → stock decremented", async () => {
     const server = app.getHttpServer();
@@ -91,38 +153,18 @@ describe("Wompi webhook E2E", () => {
     await agent.post(`/store/payments/intent/${reference}`).expect(201);
 
     // 4. Send signed webhook
-    const timestamp = Math.floor(Date.now() / 1000);
     const txId = "tx_test_1";
     const amountInCents = (product.priceCop * 2 + zone.priceCop) * 100;
-    const properties = [
-      { path: "transaction.id", value: txId },
-      { path: "transaction.status", value: "APPROVED" },
-      { path: "transaction.amount_in_cents", value: String(amountInCents) },
-    ];
-    const checksum = computeEventSignature({
-      properties,
-      timestamp,
-      eventSecret: "event_test",
-    });
-    const body = {
-      event: "transaction.updated",
-      data: {
-        transaction: {
-          id: txId,
-          reference,
-          status: "APPROVED",
-          amount_in_cents: amountInCents,
-        },
-      },
-      timestamp,
-      signature: { checksum, properties: properties.map((p) => p.path) },
-    };
+    const approved = wompiEvent(reference, "APPROVED", txId, amountInCents);
+    // reference is not included in Wompi's event signature. A tampered body
+    // must not choose the order; the API resolves it from the signed tx id.
+    approved.body.data.transaction.reference = "BMR-TAMPERED-SAME-AMOUNT";
 
-    await request(server)
-      .post("/webhooks/wompi")
-      .set("X-Event-Checksum", checksum)
-      .send(body)
-      .expect(201);
+    // Concurrent duplicate deliveries must share one atomic claim.
+    await Promise.all([
+      postWompiEvent(approved).expect(201),
+      postWompiEvent(approved).expect(201),
+    ]);
 
     // 5. Verify state
     const order = await prisma.order.findUniqueOrThrow({
@@ -136,15 +178,74 @@ describe("Wompi webhook E2E", () => {
     expect(updated.stockQuantity).toBe(startStock - 2);
 
     // 6. Idempotency — send same webhook again, stock unchanged
-    await request(server)
-      .post("/webhooks/wompi")
-      .set("X-Event-Checksum", checksum)
-      .send(body)
-      .expect(201);
+    await postWompiEvent(approved).expect(201);
     const afterReplay = await prisma.product.findUniqueOrThrow({
       where: { id: product.id },
     });
     expect(afterReplay.stockQuantity).toBe(startStock - 2);
+  });
+
+  it("lets APPROVED win across Wompi retries and ignores a later decline", async () => {
+    const product = await prisma.product.findFirstOrThrow({
+      where: { status: "published" },
+    });
+    const startStock = product.stockQuantity;
+    const total = product.priceCop;
+    const reference = `WOMPI-RETRY-${Date.now()}`;
+    const order = await prisma.order.create({
+      data: {
+        reference,
+        status: "pending",
+        subtotal: total,
+        shippingCost: 0,
+        total,
+        shippingAddress: { fullName: "Retry Test", city: "Medellín" },
+        shippingMethod: "Pickup",
+        items: {
+          create: {
+            productId: product.id,
+            nameSnapshot: product.name,
+            quantity: 1,
+            unitPriceSnapshot: product.priceCop,
+          },
+        },
+        payment: {
+          create: {
+            provider: "wompi",
+            status: "pending",
+            amount: total,
+            currency: "COP",
+          },
+        },
+      },
+    });
+    const amountInCents = total * 100;
+
+    await postWompiEvent(
+      wompiEvent(reference, "DECLINED", `${order.id}-declined`, amountInCents),
+    ).expect(201);
+    expect((await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).status)
+      .toBe("cancelled");
+
+    await postWompiEvent(
+      wompiEvent(reference, "APPROVED", `${order.id}-approved`, amountInCents),
+    ).expect(201);
+    expect((await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).status)
+      .toBe("paid");
+    expect((await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } })).status)
+      .toBe("approved");
+    expect((await prisma.product.findUniqueOrThrow({ where: { id: product.id } })).stockQuantity)
+      .toBe(startStock - 1);
+
+    await postWompiEvent(
+      wompiEvent(reference, "DECLINED", `${order.id}-late-decline`, amountInCents),
+    ).expect(201);
+    expect((await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).status)
+      .toBe("paid");
+    expect((await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } })).status)
+      .toBe("approved");
+    expect((await prisma.product.findUniqueOrThrow({ where: { id: product.id } })).stockQuantity)
+      .toBe(startStock - 1);
   });
 
   it("webhook with invalid checksum returns 401", async () => {

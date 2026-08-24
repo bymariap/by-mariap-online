@@ -48,42 +48,75 @@ export class PaymentsService {
       throw new UnauthorizedException("Invalid Wompi signature");
     }
 
-    const existing = await this.prisma.webhookLog.findUnique({
-      where: {
-        provider_eventKey: { provider: "wompi", eventKey: headerChecksum },
-      },
-    });
-    if (existing?.processedAt) return; // idempotent
-    if (!existing) {
-      await this.prisma.webhookLog.create({
-        data: {
-          provider: "wompi",
-          eventKey: headerChecksum,
-          eventType: body.event ?? "unknown",
-          rawPayload: body,
-        },
-      });
+    const eventTx = body.data?.transaction;
+    if (!eventTx?.id) throw new BadRequestException("Malformed event");
+
+    // The standard event signature authenticates the transaction id, status
+    // and amount, but not its reference. Resolve the signed id through Wompi
+    // and use only the provider response to select and reconcile the order.
+    const tx = await this.wompi.getTransaction(String(eventTx.id));
+    if (tx.id !== String(eventTx.id) || !tx.reference) {
+      throw new BadRequestException("Wompi transaction does not match event");
     }
 
-    const tx = body.data?.transaction;
-    if (!tx) throw new BadRequestException("Malformed event");
-
-    const orderRef: string = tx.reference;
-    const wompiStatus: string = tx.status;
+    const orderRef = tx.reference;
+    const wompiStatus = tx.status;
 
     await this.prisma.$transaction(async (db) => {
+      // Serialize deliveries of the same event inside PostgreSQL. A concurrent
+      // retry waits for this transaction; if it commits, the retry observes
+      // processedAt, and if it rolls back, the retry is free to process it.
+      await db.$queryRaw`
+        WITH event_lock AS (
+          SELECT pg_advisory_xact_lock(
+            hashtext('wompi'),
+            hashtext(${headerChecksum})
+          )
+        )
+        SELECT 1::int AS "acquired" FROM event_lock
+      `;
+
+      const existing = await db.webhookLog.findUnique({
+        where: {
+          provider_eventKey: { provider: "wompi", eventKey: headerChecksum },
+        },
+        select: { processedAt: true },
+      });
+      if (existing?.processedAt) return;
+      if (!existing) {
+        await db.webhookLog.create({
+          data: {
+            provider: "wompi",
+            eventKey: headerChecksum,
+            eventType: body.event ?? "unknown",
+            rawPayload: body,
+          },
+        });
+      }
+
       const order = await db.order.findUnique({
         where: { reference: orderRef },
         include: { items: true },
       });
       if (!order) throw new NotFoundException("Order not found for reference");
 
+      const amountMatches = Number(tx.amount_in_cents) === order.total * 100;
+      const currencyMatches = tx.currency === "COP";
+      if (!amountMatches || !currencyMatches) {
+        throw new BadRequestException(
+          "Transaction amount or currency does not match order",
+        );
+      }
+
       if (wompiStatus === "APPROVED") {
-        if (order.status === "pending") {
-          await db.order.update({
-            where: { id: order.id },
-            data: { status: "paid" },
-          });
+        const paidTransition = await db.order.updateMany({
+          where: {
+            id: order.id,
+            status: { in: ["pending", "cancelled"] },
+          },
+          data: { status: "paid" },
+        });
+        if (paidTransition.count === 1) {
           for (const it of order.items) {
             await db.product.update({
               where: { id: it.productId },
@@ -100,20 +133,24 @@ export class PaymentsService {
         wompiStatus === "VOIDED" ||
         wompiStatus === "ERROR"
       ) {
-        if (order.status === "pending") {
-          await db.order.update({
-            where: { id: order.id },
+        if (
+          !["paid", "preparing", "shipped", "delivered"].includes(
+            order.status,
+          )
+        ) {
+          await db.order.updateMany({
+            where: { id: order.id, status: "pending" },
             data: { status: "cancelled" },
           });
+          await db.payment.updateMany({
+            where: { orderId: order.id, status: { not: "approved" } },
+            data: {
+              status: wompiStatus.toLowerCase(),
+              providerTxId: tx.id,
+              rawPayload: body,
+            },
+          });
         }
-        await db.payment.update({
-          where: { orderId: order.id },
-          data: {
-            status: wompiStatus.toLowerCase(),
-            providerTxId: tx.id,
-            rawPayload: body,
-          },
-        });
       }
 
       await db.webhookLog.update({

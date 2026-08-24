@@ -163,7 +163,7 @@ describe("OrderDetailPage", () => {
       guestEmail: "invitada@example.com",
       guestPhone: "3107654321",
       customer: { id: null, fullName: "Ana Invitada", email: "invitada@example.com", phone: "3107654321", kind: "guest" },
-      payment: { ...order.payment, status: "pending", providerTxId: null },
+      payment: { ...order.payment!, status: "pending", providerTxId: null },
       allowedNextStatuses: [],
     });
     renderPage();

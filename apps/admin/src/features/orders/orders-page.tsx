@@ -97,6 +97,10 @@ function errorMessage(error: unknown) {
 }
 
 function PaymentState({ item }: { item: OrderListItemDTO }) {
+  if (!item.payment) {
+    return <span className="text-sm text-muted-foreground">Pago no disponible</span>;
+  }
+
   return <span className="text-sm text-muted-foreground">{paymentLabels[item.payment.status]}</span>;
 }
 

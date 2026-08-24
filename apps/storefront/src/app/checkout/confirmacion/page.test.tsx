@@ -87,6 +87,15 @@ describe("ConfirmationPage", () => {
     expect(apiGet).toHaveBeenCalledTimes(1);
   });
 
+  it("usa una señal de cancelación, no un icono de éxito, cuando el pago no se completa", async () => {
+    apiGet.mockResolvedValue({ ...pendingOrder, status: "cancelled" });
+    renderPage();
+
+    expect(await screen.findByText("Pago no completado")).toBeInTheDocument();
+    expect(screen.getByTestId("cancelled-payment-icon")).toBeInTheDocument();
+    expect(screen.queryByTestId("successful-payment-icon")).not.toBeInTheDocument();
+  });
+
   it("oculta los datos y ofrece una salida segura cuando no existe o no pertenece al visitante", async () => {
     apiGet.mockRejectedValue(new ApiError(404, null, "Not Found"));
     renderPage();

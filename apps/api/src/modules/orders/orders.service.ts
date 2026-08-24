@@ -371,6 +371,8 @@ export class OrdersService {
   }
 
   private shapeAdminPayment(payment: any) {
+    if (!payment) return null;
+
     return {
       provider: payment.provider,
       status: payment.status,

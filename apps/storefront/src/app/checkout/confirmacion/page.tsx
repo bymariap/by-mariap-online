@@ -3,6 +3,7 @@
 import { Suspense } from "react";
 import Link from "next/link";
 import CheckCircle from "@material-symbols/svg-300/outlined/check_circle.svg?react";
+import Cancel from "@material-symbols/svg-300/outlined/cancel.svg?react";
 import Schedule from "@material-symbols/svg-300/outlined/schedule.svg?react";
 import { useSearchParams } from "next/navigation";
 import { useQuery } from "@tanstack/react-query";
@@ -95,8 +96,16 @@ function ConfirmationContent() {
       <div className="text-center space-y-3 mb-10">
         {isPending ? (
           <Schedule className="h-14 w-14 mx-auto text-muted-foreground" />
+        ) : isSuccess ? (
+          <CheckCircle
+            className="h-14 w-14 mx-auto text-foreground"
+            data-testid="successful-payment-icon"
+          />
         ) : (
-          <CheckCircle className="h-14 w-14 mx-auto text-foreground" />
+          <Cancel
+            className="h-14 w-14 mx-auto text-destructive"
+            data-testid="cancelled-payment-icon"
+          />
         )}
         <h1 className="t-display text-foreground">
           {isSuccess

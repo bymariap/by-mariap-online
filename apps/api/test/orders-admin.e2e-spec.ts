@@ -6,6 +6,10 @@ import cookieParser from "cookie-parser";
 import request from "supertest";
 import { AppModule } from "../src/app.module";
 import { computeEventSignature } from "../src/modules/payments/wompi.crypto";
+import {
+  WompiClient,
+  WompiTransaction,
+} from "../src/modules/payments/wompi.client";
 import { startTestDb } from "./helpers/db";
 
 describe("Order admin authorization and state ownership E2E", () => {
@@ -16,6 +20,7 @@ describe("Order admin authorization and state ownership E2E", () => {
   let writerEmail: string;
   let wildcardEmail: string;
   let unprivilegedEmail: string;
+  const providerTransactions = new Map<string, WompiTransaction>();
   const password = "test-password-123";
   let orderSequence = 0;
 
@@ -28,6 +33,13 @@ describe("Order admin authorization and state ownership E2E", () => {
     process.env.COOKIE_DOMAIN = "";
 
     const mod = await Test.createTestingModule({ imports: [AppModule] }).compile();
+    jest
+      .spyOn(mod.get(WompiClient), "getTransaction")
+      .mockImplementation(async (id) => {
+        const transaction = providerTransactions.get(id);
+        if (!transaction) throw new Error(`Missing Wompi transaction ${id}`);
+        return transaction;
+      });
     app = mod.createNestApplication();
     app.use(cookieParser());
     app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true }));
@@ -173,6 +185,13 @@ describe("Order admin authorization and state ownership E2E", () => {
       timestamp,
       eventSecret: process.env.WOMPI_EVENT_SECRET!,
     });
+    providerTransactions.set(txId, {
+      id: txId,
+      reference,
+      status,
+      amount_in_cents: 1000000,
+      currency: "COP",
+    });
     await request(app.getHttpServer())
       .post("/webhooks/wompi")
       .set("X-Event-Checksum", checksum)
@@ -184,6 +203,7 @@ describe("Order admin authorization and state ownership E2E", () => {
             reference,
             status,
             amount_in_cents: 1000000,
+            currency: "COP",
           },
         },
         timestamp,

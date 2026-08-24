@@ -164,6 +164,16 @@ describe("OrdersPage", () => {
     expect(list).toHaveBeenCalledTimes(2);
   });
 
+  it("muestra un pago histórico ausente sin romper tabla ni tarjeta", async () => {
+    list.mockResolvedValueOnce({
+      ...page,
+      items: [{ ...page.items[0], payment: null }],
+    });
+    renderPage();
+
+    expect(await screen.findAllByText("Pago no disponible")).toHaveLength(2);
+  });
+
   it.each([
     ["pending", "Esperando pago"],
     ["paid", "Pagado"],

@@ -19,6 +19,7 @@ export interface WompiTransaction {
   reference: string;
   status: "PENDING" | "APPROVED" | "DECLINED" | "VOIDED" | "ERROR";
   amount_in_cents: number;
+  currency: string;
 }
 
 @Injectable()
@@ -43,8 +44,12 @@ export class WompiClient {
 
   async getTransaction(id: string): Promise<WompiTransaction> {
     const base = required("WOMPI_API_URL");
+    const publicKey = required("WOMPI_PUBLIC_KEY");
     const res = await fetch(`${base}/transactions/${id}`, {
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        Authorization: `Bearer ${publicKey}`,
+        "Content-Type": "application/json",
+      },
     });
     if (!res.ok) throw new Error(`Wompi GET tx failed: ${res.status}`);
     const body = await res.json();

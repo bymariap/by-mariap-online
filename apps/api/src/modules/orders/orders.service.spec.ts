@@ -429,6 +429,17 @@ describe("OrdersService.listAdmin", () => {
     expect(prisma.$transaction).toHaveBeenCalledWith(expect.any(Array));
   });
 
+  it("returns a historical admin row with a null payment instead of failing", async () => {
+    (prisma.$transaction as any).mockResolvedValueOnce([
+      [{ ...adminOrder, payment: null }],
+      1,
+    ]);
+
+    const out = await svc.listAdmin({} as any);
+
+    expect(out.items[0].payment).toBeNull();
+  });
+
   it("escapes ILIKE wildcards so guest-name searches retain literal contains semantics", async () => {
     (prisma.$transaction as any).mockResolvedValueOnce([[], 0]);
     (prisma.$queryRaw as any).mockResolvedValueOnce([]);
@@ -498,6 +509,15 @@ describe("OrdersService.findAdminById", () => {
     await expect(svc.findAdminById("missing")).rejects.toBeInstanceOf(
       NotFoundException,
     );
+  });
+
+  it("returns null payment data for a historical order without a payment row", async () => {
+    (prisma.order as any).findUnique.mockResolvedValueOnce({
+      ...adminOrder,
+      payment: null,
+    });
+
+    expect((await svc.findAdminById("o1")).payment).toBeNull();
   });
 });
 
