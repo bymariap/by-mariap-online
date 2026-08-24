@@ -1,0 +1,107 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import ConfirmationPage from "./page";
+
+const { apiGet, ApiError } = vi.hoisted(() => ({
+  apiGet: vi.fn(),
+  ApiError: class ApiError extends Error {
+    constructor(public status: number, public body: unknown, message: string) {
+      super(message);
+    }
+  },
+}));
+const searchParams = new URLSearchParams("id=ORDER-123");
+
+vi.mock("next/navigation", () => ({
+  useSearchParams: () => searchParams,
+}));
+vi.mock("@/lib/api/client", () => ({
+  api: { get: apiGet },
+  ApiError,
+}));
+
+const pendingOrder = {
+  id: "order-1",
+  reference: "ORDER-123",
+  status: "pending" as const,
+  customerId: null,
+  guestEmail: "private@example.com",
+  guestPhone: "3001234567",
+  subtotal: 80000,
+  shippingCost: 12000,
+  total: 92000,
+  shippingAddress: { fullName: "María Pérez", phone: "3001234567", address: "Calle privada", city: "Medellín" },
+  shippingMethod: "Envío",
+  items: [{ id: "item-1", productId: "product-1", nameSnapshot: "Producto privado", quantity: 1, unitPriceSnapshot: 80000 }],
+  createdAt: "2026-08-24T00:00:00.000Z",
+  updatedAt: "2026-08-24T00:00:00.000Z",
+};
+
+function renderPage() {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } },
+  });
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <ConfirmationPage />
+    </QueryClientProvider>,
+  );
+}
+
+describe("ConfirmationPage", () => {
+  beforeEach(() => {
+    apiGet.mockReset();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("vuelve a consultar cada 3000 ms mientras el pedido sigue pendiente", async () => {
+    vi.useFakeTimers();
+    apiGet.mockResolvedValue(pendingOrder);
+    renderPage();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByText("Procesando tu pago…")).toBeInTheDocument();
+    expect(apiGet).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    expect(apiGet).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["paid", "preparing", "shipped", "delivered", "cancelled"] as const)("deja de consultar cuando el pedido está %s", async (status) => {
+    vi.useFakeTimers();
+    apiGet.mockResolvedValue({ ...pendingOrder, status });
+    renderPage();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(9000);
+    });
+    expect(apiGet).toHaveBeenCalledTimes(1);
+  });
+
+  it("oculta los datos y ofrece una salida segura cuando no existe o no pertenece al visitante", async () => {
+    apiGet.mockRejectedValue(new ApiError(404, null, "Not Found"));
+    renderPage();
+
+    expect(await screen.findByText(/no pudimos encontrar un pedido asociado/i)).toBeInTheDocument();
+    expect(screen.queryByText("Producto privado")).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /volver a productos/i })).toHaveAttribute("href", "/productos");
+  });
+
+  it("permite reintentar un error temporal de consulta", async () => {
+    apiGet.mockRejectedValueOnce(new Error("Network error")).mockResolvedValueOnce(pendingOrder);
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(await screen.findByRole("button", { name: /reintentar/i }));
+    expect(await screen.findByText("Procesando tu pago…")).toBeInTheDocument();
+  });
+});

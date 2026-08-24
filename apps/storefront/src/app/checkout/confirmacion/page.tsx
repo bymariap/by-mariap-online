@@ -6,7 +6,7 @@ import CheckCircle from "@material-symbols/svg-300/outlined/check_circle.svg?rea
 import Schedule from "@material-symbols/svg-300/outlined/schedule.svg?react";
 import { useSearchParams } from "next/navigation";
 import { useQuery } from "@tanstack/react-query";
-import { api } from "@/lib/api/client";
+import { api, ApiError } from "@/lib/api/client";
 import { endpoints } from "@/lib/api/endpoints";
 import { OrderStatusPill } from "@/components/order-status-pill";
 import { Separator } from "@/components/ui/separator";
@@ -40,6 +40,40 @@ function ConfirmationContent() {
         </p>
       </div>
     );
+  if (order.isError) {
+    const isNotFound = order.error instanceof ApiError && order.error.status === 404;
+
+    return (
+      <div className="container py-20 text-center">
+        <h1 className="t-display text-foreground mb-3">
+          {isNotFound ? "No encontramos tu pedido" : "No pudimos consultar tu pedido"}
+        </h1>
+        <p className="text-sm font-body text-muted-foreground mb-6">
+          {isNotFound
+            ? "No pudimos encontrar un pedido asociado a esta visita."
+            : "Ocurrió un problema al consultar el estado del pago."}
+        </p>
+        <div className="flex flex-col sm:flex-row gap-3 justify-center">
+          {!isNotFound && (
+            <button
+              type="button"
+              onClick={() => order.refetch()}
+              disabled={order.isFetching}
+              className="inline-flex h-12 px-8 items-center justify-center rounded-full bg-primary text-primary-foreground font-body text-sm font-medium hover:opacity-90 transition-opacity disabled:opacity-50"
+            >
+              {order.isFetching ? "Reintentando…" : "Reintentar"}
+            </button>
+          )}
+          <Link
+            href="/productos"
+            className="inline-flex h-12 px-8 items-center justify-center rounded-full border border-border font-body text-sm font-medium hover:bg-muted transition-colors"
+          >
+            Volver a productos
+          </Link>
+        </div>
+      </div>
+    );
+  }
   if (!order.data)
     return (
       <div className="container py-20 text-center">

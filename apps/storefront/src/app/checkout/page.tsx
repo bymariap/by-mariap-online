@@ -99,7 +99,7 @@ export default function CheckoutPage() {
         guestEmail: me.data ? undefined : values.guestEmail,
         guestPhone: me.data ? undefined : values.guestPhone,
       });
-      const intent = await api.get<PaymentIntentDTO>(
+      const intent = await api.post<PaymentIntentDTO>(
         endpoints.storePayIntent(order.reference),
       );
       const siteUrl = process.env.NEXT_PUBLIC_SITE_URL ?? window.location.origin;

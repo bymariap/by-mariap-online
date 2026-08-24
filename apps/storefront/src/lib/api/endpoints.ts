@@ -15,4 +15,5 @@ export const endpoints = {
   authRefresh: "/auth/refresh",
   me: "/me",
   meOrders: "/me/orders",
+  meOrder: (id: string) => `/me/orders/${id}`,
 } as const;

@@ -1,0 +1,75 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import OrderDetailPage from "./page";
+
+const { apiGet } = vi.hoisted(() => ({ apiGet: vi.fn() }));
+
+vi.mock("next/navigation", () => ({ useParams: () => ({ id: "order-1" }) }));
+vi.mock("@/lib/api/client", () => ({ api: { get: apiGet } }));
+
+const order = {
+  id: "order-1", reference: "ORDER-123", status: "paid" as const, customerId: "customer-1",
+  guestEmail: null, guestPhone: null, subtotal: 80000, shippingCost: 12000, total: 92000,
+  shippingAddress: { fullName: "María Pérez", phone: "3001234567", address: "Calle 10 # 20-30", city: "Medellín", notes: "Portería" },
+  shippingMethod: "Envío", items: [{ id: "item-1", productId: "product-1", nameSnapshot: "Masaje facial", quantity: 2, unitPriceSnapshot: 40000 }],
+  createdAt: "2026-08-24T00:00:00.000Z", updatedAt: "2026-08-24T00:00:00.000Z",
+};
+
+function renderPage(initialError?: Error) {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, retryOnMount: false, refetchOnMount: false } } });
+  if (initialError) {
+    queryClient.getQueryCache().build(queryClient, {
+      queryKey: ["me-order", "order-1"],
+      queryFn: apiGet,
+    }).setState({
+      error: initialError,
+      errorUpdateCount: 1,
+      errorUpdatedAt: Date.now(),
+      fetchStatus: "idle",
+      status: "error",
+    });
+  }
+  return render(<QueryClientProvider client={queryClient}><OrderDetailPage /></QueryClientProvider>);
+}
+
+describe("OrderDetailPage", () => {
+  beforeEach(() => apiGet.mockReset());
+
+  it("muestra una carga segura mientras obtiene el pedido", async () => {
+    apiGet.mockResolvedValue(order);
+    renderPage();
+
+    expect(screen.getByText("Cargando pedido…")).toBeInTheDocument();
+    await screen.findByRole("heading", { name: "ORDER-123" });
+  });
+
+  it("muestra artículos, totales, dirección y estado obtenidos del detalle protegido", async () => {
+    apiGet.mockResolvedValue(order);
+    renderPage();
+
+    expect(await screen.findByRole("heading", { name: "ORDER-123" })).toBeInTheDocument();
+    expect(screen.getByText("Masaje facial ×2")).toBeInTheDocument();
+    expect(screen.getByText("Calle 10 # 20-30")).toBeInTheDocument();
+    expect(screen.getByText("Pagado")).toBeInTheDocument();
+    expect(apiGet).toHaveBeenCalledWith("/me/orders/order-1");
+    expect(screen.getByRole("link", { name: /volver a mis pedidos/i })).toHaveAttribute("href", "/mi-cuenta/pedidos");
+  });
+
+  it("muestra una recuperación segura cuando el pedido no existe", async () => {
+    renderPage(Object.assign(new Error("Not Found"), { status: 404 }));
+
+    expect(screen.getByText(/no encontramos este pedido/i)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /volver a mis pedidos/i })).toHaveAttribute("href", "/mi-cuenta/pedidos");
+  });
+
+  it("permite reintentar un error temporal", async () => {
+    apiGet.mockRejectedValueOnce(new Error("Network error")).mockResolvedValueOnce(order);
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(await screen.findByRole("button", { name: /reintentar/i }));
+    expect(await screen.findByRole("heading", { name: "ORDER-123" })).toBeInTheDocument();
+  });
+});

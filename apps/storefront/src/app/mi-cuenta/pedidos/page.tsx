@@ -68,7 +68,7 @@ export default function OrdersPage() {
             <div className="flex items-center gap-3">
               <OrderStatusPill status={o.status} />
               <Link
-                href={`/checkout/confirmacion?id=${o.reference}`}
+                href={`/mi-cuenta/pedidos/${o.id}`}
                 className="text-xs font-body text-muted-foreground hover:text-foreground underline transition-colors"
               >
                 Ver detalle
