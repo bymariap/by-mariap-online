@@ -4,12 +4,21 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import CheckoutPage from "./page";
 
-const { apiPost, buildWompiRedirectUrl } = vi.hoisted(() => ({
+const { apiGet, apiPost, ApiError, buildWompiRedirectUrl, routerPush } = vi.hoisted(() => ({
+  apiGet: vi.fn(),
   apiPost: vi.fn(),
+  ApiError: class ApiError extends Error {
+    constructor(public status: number, public body: unknown, message: string) {
+      super(message);
+    }
+  },
   buildWompiRedirectUrl: vi.fn(() => "#wompi"),
+  routerPush: vi.fn(),
 }));
 
-vi.mock("next/navigation", () => ({ useRouter: () => ({ replace: vi.fn() }) }));
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({ replace: vi.fn(), push: routerPush }),
+}));
 vi.mock("@/lib/cart/hooks", () => ({
   useCart: () => ({
     isLoading: false,
@@ -21,10 +30,10 @@ vi.mock("@/lib/auth/hooks", () => ({
 }));
 vi.mock("@/lib/api/client", () => ({
   api: {
-    get: vi.fn().mockResolvedValue([{ id: "zone-1", name: "Medellín", priceCop: 12000, isPickup: false }]),
+    get: apiGet,
     post: apiPost,
   },
-  ApiError: class ApiError extends Error {},
+  ApiError,
 }));
 vi.mock("@/lib/wompi", () => ({ buildWompiRedirectUrl }));
 
@@ -39,8 +48,13 @@ function renderPage() {
 
 describe("CheckoutPage", () => {
   beforeEach(() => {
+    apiGet.mockReset();
     apiPost.mockReset();
     buildWompiRedirectUrl.mockClear();
+    routerPush.mockReset();
+    apiGet.mockResolvedValue([
+      { id: "zone-1", name: "Medellín", priceCop: 12000, isPickup: false },
+    ]);
     apiPost
       .mockResolvedValueOnce({ id: "order-1", reference: "ORDER-123" })
       .mockResolvedValueOnce({
@@ -72,5 +86,31 @@ describe("CheckoutPage", () => {
       expect.stringContaining("/checkout/confirmacion?id=ORDER-123"),
     );
     expect(window.location.hash).toBe("#wompi");
+  });
+
+  it("consulta el estado y lleva a confirmación cuando el intent rechaza una orden ya pagada", async () => {
+    const user = userEvent.setup();
+    apiPost.mockReset();
+    apiPost
+      .mockResolvedValueOnce({ id: "order-1", reference: "ORDER-123" })
+      .mockRejectedValueOnce(new ApiError(400, null, "La orden ya no está pendiente"));
+    apiGet.mockReset();
+    apiGet
+      .mockResolvedValueOnce([
+        { id: "zone-1", name: "Medellín", priceCop: 12000, isPickup: false },
+      ])
+      .mockResolvedValueOnce({ status: "paid" });
+    renderPage();
+
+    await user.clear(screen.getByLabelText("Dirección"));
+    await user.type(screen.getByLabelText("Dirección"), "Calle 10 # 20-30");
+    await user.click(await screen.findByRole("radio", { name: /medellín/i }));
+    await user.click(screen.getByRole("button", { name: "Pagar con Wompi" }));
+
+    await waitFor(() => {
+      expect(apiGet).toHaveBeenCalledWith("/store/orders/ORDER-123");
+    });
+    expect(buildWompiRedirectUrl).not.toHaveBeenCalled();
+    expect(routerPush).toHaveBeenCalledWith("/checkout/confirmacion?id=ORDER-123");
   });
 });

@@ -80,6 +80,7 @@ export default function CheckoutPage() {
   const total = (cart.data?.subtotal ?? 0) + shippingCost;
 
   async function onSubmit(values: FormValues) {
+    let orderReference: string | null = null;
     try {
       if (!me.data && !values.guestEmail) {
         form.setError("guestEmail", {
@@ -99,6 +100,7 @@ export default function CheckoutPage() {
         guestEmail: me.data ? undefined : values.guestEmail,
         guestPhone: me.data ? undefined : values.guestPhone,
       });
+      orderReference = order.reference;
       const intent = await api.post<PaymentIntentDTO>(
         endpoints.storePayIntent(order.reference),
       );
@@ -106,6 +108,27 @@ export default function CheckoutPage() {
       const redirectUrl = `${siteUrl}/checkout/confirmacion?id=${order.reference}`;
       window.location.href = buildWompiRedirectUrl(intent, redirectUrl);
     } catch (e: unknown) {
+      if (e instanceof ApiError && e.status === 400 && orderReference) {
+        try {
+          const currentOrder = await api.get<OrderDTO>(
+            endpoints.storeOrder(orderReference),
+          );
+          if (currentOrder.status !== "pending") {
+            toast.info("El pago ya fue actualizado. Consulta el estado de tu pedido.");
+            router.push(`/checkout/confirmacion?id=${orderReference}`);
+            return;
+          }
+          toast.error(
+            "Tu pago sigue pendiente de confirmación. Espera unos segundos e inténtalo de nuevo.",
+          );
+          return;
+        } catch {
+          toast.error(
+            "No pudimos consultar el estado actual del pago. Espera unos segundos e inténtalo de nuevo.",
+          );
+          return;
+        }
+      }
       if (e instanceof ApiError && (e.body as { code?: string })?.code === "OUT_OF_STOCK") {
         toast.error("Uno de los productos quedó sin stock. Revisa tu carrito.");
       } else {
