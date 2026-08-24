@@ -122,7 +122,10 @@ describe("Order buyer access E2E", () => {
 
   it("keeps catalog, cart, shipping, and guest checkout routes public", async () => {
     await request(app.getHttpServer()).get("/store/products").expect(200);
-    await request(app.getHttpServer()).get("/store/shipping/options?city=Medellín").expect(200);
+    await request(app.getHttpServer())
+      .get("/store/shipping/options")
+      .query({ city: "Medellín" })
+      .expect(200);
 
     const { reference } = await createGuestOrder();
     expect(reference).toMatch(/^BMR-/);
