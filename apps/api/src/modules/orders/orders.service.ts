@@ -1,8 +1,6 @@
 import {
   BadRequestException,
   ConflictException,
-  HttpException,
-  HttpStatus,
   Injectable,
   NotFoundException,
 } from "@nestjs/common";
@@ -20,6 +18,8 @@ import {
   matchesGuestAccessToken,
 } from "./order-access";
 import { ListOrdersQueryDto } from "./dto/list-orders-query.dto";
+import { OrderInventoryService } from "./order-inventory.service";
+import { readReservationTtlMinutes } from "./reservation-config";
 
 export interface OrderBuyer {
   userId?: string;
@@ -32,7 +32,10 @@ export class OrdersService {
     private prisma: PrismaService,
     private cart: CartService,
     private shipping: ShippingService,
+    private inventory: OrderInventoryService,
   ) {}
+
+  private readonly reservationTtlMinutes = readReservationTtlMinutes();
 
   async createFromCart(owner: CartOwner, dto: CreateOrderDto) {
     const cart = owner.userId
@@ -53,26 +56,6 @@ export class OrdersService {
 
     const zone = await this.shipping.findById(dto.shippingZoneId);
 
-    const productIds = cart.items.map((it: any) => it.productId);
-    const products = await this.prisma.product.findMany({
-      where: { id: { in: productIds } },
-      select: { id: true, stockQuantity: true, name: true, priceCop: true },
-    });
-    const stockMap = new Map(products.map((p) => [p.id, p]));
-
-    for (const it of cart.items) {
-      const p = stockMap.get(it.productId);
-      if (!p || p.stockQuantity < it.quantity) {
-        throw new HttpException(
-          {
-            code: "OUT_OF_STOCK",
-            message: `Insufficient stock for ${p?.name ?? it.productId}`,
-          },
-          HttpStatus.CONFLICT,
-        );
-      }
-    }
-
     const subtotal = cart.items.reduce(
       (s: number, it: { lineTotal: number }) => s + it.lineTotal,
       0,
@@ -80,6 +63,10 @@ export class OrdersService {
     const shippingCost = zone.priceCop;
     const total = subtotal + shippingCost;
     const reference = `BMR-${randomUUID().slice(0, 8).toUpperCase()}`;
+    const now = new Date();
+    const expiresAt = new Date(
+      now.getTime() + this.reservationTtlMinutes * 60 * 1000,
+    );
 
     return this.prisma.$transaction(async (tx) => {
       const order = await tx.order.create({
@@ -120,9 +107,24 @@ export class OrdersService {
         },
       });
 
+      const reservation = await this.inventory.reserve(
+        tx,
+        order.id,
+        order.items.map((item) => ({
+          orderItemId: item.id,
+          productId: item.productId,
+          quantity: item.quantity,
+        })),
+        expiresAt,
+      );
+
       await tx.cartItem.deleteMany({ where: { cartId: cart.id } });
 
-      return this.shape({ ...order, payment, reservations: [] });
+      return this.shape({
+        ...order,
+        payment,
+        reservations: reservation ? [reservation] : [],
+      });
     });
   }
 

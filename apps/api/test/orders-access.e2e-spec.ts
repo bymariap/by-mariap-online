@@ -24,6 +24,12 @@ describe("Order buyer access E2E", () => {
     process.env.JWT_REFRESH_SECRET = "orders-access-refresh";
     process.env.WOMPI_PUBLIC_KEY = "pub_test";
     process.env.WOMPI_INTEGRITY_SECRET = "integ_test";
+    process.env.ORDER_RESERVATION_TTL_MINUTES = "30";
+    process.env.R2_ENDPOINT = "http://127.0.0.1:9000";
+    process.env.R2_ACCESS_KEY_ID = "test-access-key";
+    process.env.R2_SECRET_ACCESS_KEY = "test-secret-key";
+    process.env.R2_BUCKET = "test-bucket";
+    process.env.R2_PUBLIC_BASE_URL = "http://127.0.0.1:9000/test-bucket";
     // Supertest's in-memory host must receive the guest cookie back.
     process.env.COOKIE_DOMAIN = "";
 
@@ -129,6 +135,152 @@ describe("Order buyer access E2E", () => {
 
     const { reference } = await createGuestOrder();
     expect(reference).toMatch(/^BMR-/);
+  });
+
+  it("lets exactly one checkout reserve the last unit without leaving a partial losing order", async () => {
+    const product = await prisma.product.create({
+      data: {
+        name: "Last unit race product",
+        slug: `last-unit-race-${Date.now()}`,
+        priceCop: 39000,
+        stockQuantity: 1,
+        status: "published",
+      },
+    });
+    const first = request.agent(app.getHttpServer());
+    const second = request.agent(app.getHttpServer());
+
+    await Promise.all([
+      first
+        .post("/store/cart/items")
+        .send({ productId: product.id, quantity: 1 })
+        .expect(201),
+      second
+        .post("/store/cart/items")
+        .send({ productId: product.id, quantity: 1 })
+        .expect(201),
+    ]);
+
+    const responses = await Promise.all([
+      first
+        .post("/store/orders")
+        .send({
+          ...orderPayload(),
+          guestEmail: "first-racer@example.test",
+          guestPhone: "3001234567",
+        }),
+      second
+        .post("/store/orders")
+        .send({
+          ...orderPayload(),
+          guestEmail: "second-racer@example.test",
+          guestPhone: "3007654321",
+        }),
+    ]);
+
+    expect(responses.map((response) => response.status).sort()).toEqual([
+      201,
+      409,
+    ]);
+    expect(
+      responses.find((response) => response.status === 409)?.body,
+    ).toMatchObject({ code: "OUT_OF_STOCK" });
+    expect(
+      await prisma.product.findUniqueOrThrow({ where: { id: product.id } }),
+    ).toMatchObject({ stockQuantity: 0 });
+    expect(
+      await prisma.inventoryReservation.count({
+        where: { status: "active", items: { some: { productId: product.id } } },
+      }),
+    ).toBe(1);
+    expect(
+      await prisma.order.count({
+        where: { items: { some: { productId: product.id } } },
+      }),
+    ).toBe(1);
+    expect(
+      await prisma.inventoryMovement.count({
+        where: { productId: product.id, type: "reserve" },
+      }),
+    ).toBe(1);
+  });
+
+  it("rolls back a multi-product checkout when any line is out of stock", async () => {
+    const [available, unavailable] = await Promise.all([
+      prisma.product.create({
+        data: {
+          name: "Available rollback product",
+          slug: `available-rollback-${Date.now()}`,
+          priceCop: 19000,
+          stockQuantity: 1,
+          status: "published",
+        },
+      }),
+      prisma.product.create({
+        data: {
+          name: "Unavailable rollback product",
+          slug: `unavailable-rollback-${Date.now()}`,
+          priceCop: 29000,
+          stockQuantity: 0,
+          status: "published",
+        },
+      }),
+    ]);
+    const agent = request.agent(app.getHttpServer());
+    await agent
+      .post("/store/cart/items")
+      .send({ productId: available.id, quantity: 1 })
+      .expect(201);
+    await agent
+      .post("/store/cart/items")
+      .send({ productId: unavailable.id, quantity: 1 })
+      .expect(201);
+
+    const response = await agent
+      .post("/store/orders")
+      .send({
+        ...orderPayload(),
+        guestEmail: "rollback@example.test",
+        guestPhone: "3001112233",
+      })
+      .expect(409);
+
+    expect(response.body).toMatchObject({ code: "OUT_OF_STOCK" });
+    expect(
+      await prisma.product.findMany({
+        where: { id: { in: [available.id, unavailable.id] } },
+        orderBy: { id: "asc" },
+        select: { id: true, stockQuantity: true },
+      }),
+    ).toEqual(
+      [
+        { id: available.id, stockQuantity: 1 },
+        { id: unavailable.id, stockQuantity: 0 },
+      ].sort((left, right) => left.id.localeCompare(right.id)),
+    );
+    expect(
+      await prisma.order.count({
+        where: {
+          items: {
+            some: { productId: { in: [available.id, unavailable.id] } },
+          },
+        },
+      }),
+    ).toBe(0);
+    expect(
+      await prisma.inventoryMovement.count({
+        where: { productId: { in: [available.id, unavailable.id] } },
+      }),
+    ).toBe(0);
+    expect(
+      await prisma.inventoryReservation.count({
+        where: {
+          items: {
+            some: { productId: { in: [available.id, unavailable.id] } },
+          },
+        },
+      }),
+    ).toBe(0);
   });
 
   async function createGuestOrder() {
