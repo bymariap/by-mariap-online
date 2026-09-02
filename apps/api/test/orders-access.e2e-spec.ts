@@ -205,6 +205,56 @@ describe("Order buyer access E2E", () => {
     ).toBe(1);
   });
 
+  it("creates only one order when the same guest cart checks out concurrently", async () => {
+    const product = await prisma.product.create({
+      data: {
+        name: "Same cart race product",
+        slug: `same-cart-race-${Date.now()}`,
+        priceCop: 33000,
+        stockQuantity: 2,
+        status: "published",
+      },
+    });
+    const agent = request.agent(app.getHttpServer());
+    await agent
+      .post("/store/cart/items")
+      .send({ productId: product.id, quantity: 1 })
+      .expect(201);
+    const payload = {
+      ...orderPayload(),
+      guestEmail: "same-cart-race@example.test",
+      guestPhone: "3009090909",
+    };
+
+    const responses = await Promise.all([
+      agent.post("/store/orders").send(payload),
+      agent.post("/store/orders").send(payload),
+    ]);
+
+    expect(responses.map((response) => response.status).sort()).toEqual([
+      201,
+      400,
+    ]);
+    expect(
+      await prisma.product.findUniqueOrThrow({ where: { id: product.id } }),
+    ).toMatchObject({ stockQuantity: 1 });
+    expect(
+      await prisma.order.count({
+        where: { items: { some: { productId: product.id } } },
+      }),
+    ).toBe(1);
+    expect(
+      await prisma.inventoryReservation.count({
+        where: { status: "active", items: { some: { productId: product.id } } },
+      }),
+    ).toBe(1);
+    expect(
+      await prisma.inventoryMovement.count({
+        where: { productId: product.id, type: "reserve" },
+      }),
+    ).toBe(1);
+  });
+
   it("rolls back a multi-product checkout when any line is out of stock", async () => {
     const [available, unavailable] = await Promise.all([
       prisma.product.create({

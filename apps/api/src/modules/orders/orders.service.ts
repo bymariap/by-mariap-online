@@ -38,13 +38,9 @@ export class OrdersService {
   private readonly reservationTtlMinutes = readReservationTtlMinutes();
 
   async createFromCart(owner: CartOwner, dto: CreateOrderDto) {
-    const cart = owner.userId
+    const cartHandle = owner.userId
       ? await this.cart.getForUser(owner.userId)
       : await this.cart.getForGuest(owner.guestToken!);
-
-    if (cart.items.length === 0) {
-      throw new BadRequestException("Cart is empty");
-    }
 
     if (!owner.userId) {
       if (!dto.guestEmail || !dto.guestPhone) {
@@ -56,19 +52,44 @@ export class OrdersService {
 
     const zone = await this.shipping.findById(dto.shippingZoneId);
 
-    const subtotal = cart.items.reduce(
-      (s: number, it: { lineTotal: number }) => s + it.lineTotal,
-      0,
-    );
-    const shippingCost = zone.priceCop;
-    const total = subtotal + shippingCost;
-    const reference = `BMR-${randomUUID().slice(0, 8).toUpperCase()}`;
-    const now = new Date();
-    const expiresAt = new Date(
-      now.getTime() + this.reservationTtlMinutes * 60 * 1000,
-    );
-
     return this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`
+        WITH cart_lock AS (
+          SELECT pg_advisory_xact_lock(
+            hashtext('cart'),
+            hashtext(${cartHandle.id})
+          )
+        )
+        SELECT 1::int AS "acquired" FROM cart_lock
+      `;
+      const cart = await tx.cart.findFirst({
+        where: owner.userId
+          ? { id: cartHandle.id, customerId: owner.userId }
+          : { id: cartHandle.id, guestToken: owner.guestToken },
+        include: {
+          items: {
+            include: { product: { select: { name: true } } },
+            orderBy: { id: "asc" },
+          },
+        },
+      });
+      if (!cart) throw new NotFoundException();
+      if (cart.items.length === 0) {
+        throw new BadRequestException("Cart is empty");
+      }
+
+      const subtotal = cart.items.reduce(
+        (sum, item) => sum + item.quantity * item.unitPriceSnapshot,
+        0,
+      );
+      const shippingCost = zone.priceCop;
+      const total = subtotal + shippingCost;
+      const reference = `BMR-${randomUUID().slice(0, 8).toUpperCase()}`;
+      const now = new Date();
+      const expiresAt = new Date(
+        now.getTime() + this.reservationTtlMinutes * 60 * 1000,
+      );
+
       const order = await tx.order.create({
         data: {
           reference,
@@ -86,9 +107,9 @@ export class OrdersService {
             dto.shippingAddress as unknown as Prisma.InputJsonValue,
           shippingMethod: zone.name,
           items: {
-            create: cart.items.map((it: any) => ({
+            create: cart.items.map((it) => ({
               productId: it.productId,
-              nameSnapshot: it.productName,
+              nameSnapshot: it.product.name,
               quantity: it.quantity,
               unitPriceSnapshot: it.unitPriceSnapshot,
             })),

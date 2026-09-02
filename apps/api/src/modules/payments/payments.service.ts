@@ -9,6 +9,8 @@ import { WompiClient } from "./wompi.client";
 import { computeEventSignature } from "./wompi.crypto";
 import { OrderBuyer, OrdersService } from "../orders/orders.service";
 import { PaymentStatus } from "@prisma/client";
+import { OrderInventoryService } from "../orders/order-inventory.service";
+import { OrderLockService } from "../orders/order-lock.service";
 
 @Injectable()
 export class PaymentsService {
@@ -16,6 +18,8 @@ export class PaymentsService {
     private prisma: PrismaService,
     private wompi: WompiClient,
     private orders: OrdersService,
+    private inventory: OrderInventoryService,
+    private orderLock: OrderLockService,
   ) {}
 
   async createIntent(orderReference: string, buyer: OrderBuyer) {
@@ -99,9 +103,18 @@ export class PaymentsService {
         });
       }
 
-      const order = await db.order.findUnique({
+      const orderMatch = await db.order.findUnique({
         where: { reference: orderRef },
-        include: { items: true },
+        select: { id: true },
+      });
+      if (!orderMatch) {
+        throw new NotFoundException("Order not found for reference");
+      }
+
+      await this.orderLock.lock(db, orderMatch.id);
+      const order = await db.order.findUnique({
+        where: { id: orderMatch.id },
+        include: { items: true, reservations: true },
       });
       if (!order) throw new NotFoundException("Order not found for reference");
 
@@ -113,19 +126,21 @@ export class PaymentsService {
         );
       }
 
+      const causeKey = `webhook:wompi:${providedChecksum}`;
       if (wompiStatus === "APPROVED") {
-        const paidTransition = await db.order.updateMany({
-          where: {
-            id: order.id,
-            status: { in: ["pending", "cancelled"] },
-          },
-          data: { status: "paid" },
-        });
-        if (paidTransition.count === 1) {
-          for (const it of order.items) {
-            await db.product.update({
-              where: { id: it.productId },
-              data: { stockQuantity: { decrement: it.quantity } },
+        const hasActiveReservation = order.reservations.some(
+          (reservation) => reservation.status === "active",
+        );
+        if (order.status === "pending" && hasActiveReservation) {
+          const consumed = await this.inventory.consumeActive(
+            db,
+            order.id,
+            causeKey,
+          );
+          if (consumed) {
+            await db.order.updateMany({
+              where: { id: order.id, status: "pending" },
+              data: { status: "paid" },
             });
           }
         }
@@ -134,15 +149,19 @@ export class PaymentsService {
           data: { status: "approved", providerTxId: tx.id, rawPayload: body },
         });
       } else if (isRejectedWompiStatus(wompiStatus)) {
-        if (
-          !["paid", "preparing", "shipped", "delivered"].includes(
-            order.status,
-          )
-        ) {
-          await db.order.updateMany({
+        if (order.status === "pending") {
+          const cancelled = await db.order.updateMany({
             where: { id: order.id, status: "pending" },
             data: { status: "cancelled" },
           });
+          if (cancelled.count === 1) {
+            await this.inventory.releaseActive(
+              db,
+              order.id,
+              `Payment ${wompiStatus.toLowerCase()}`,
+              causeKey,
+            );
+          }
           await db.payment.updateMany({
             where: { orderId: order.id, status: { not: "approved" } },
             data: {

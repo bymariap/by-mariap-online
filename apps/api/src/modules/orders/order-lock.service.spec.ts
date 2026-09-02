@@ -16,8 +16,8 @@ describe("OrderLockService", () => {
     expect(queryRaw).toHaveBeenCalledTimes(1);
     expect(queryRaw).toHaveBeenCalledWith(
       [
-        "SELECT pg_advisory_xact_lock(hashtext('order'), hashtext(",
-        "))",
+        "\n      WITH order_lock AS (\n        SELECT pg_advisory_xact_lock(hashtext('order'), hashtext(",
+        "))\n      )\n      SELECT 1::int AS \"acquired\" FROM order_lock\n    ",
       ],
       "order-42",
     );

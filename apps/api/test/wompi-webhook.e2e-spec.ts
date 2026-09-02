@@ -29,6 +29,12 @@ describe("Wompi webhook E2E", () => {
     process.env.WOMPI_PUBLIC_KEY = "pub_test";
     process.env.WOMPI_INTEGRITY_SECRET = "integ_test";
     process.env.WOMPI_EVENT_SECRET = "event_test";
+    process.env.ORDER_RESERVATION_TTL_MINUTES = "30";
+    process.env.R2_ENDPOINT = "http://127.0.0.1:9000";
+    process.env.R2_ACCESS_KEY_ID = "test-access-key";
+    process.env.R2_SECRET_ACCESS_KEY = "test-secret-key";
+    process.env.R2_BUCKET = "test-bucket";
+    process.env.R2_PUBLIC_BASE_URL = "http://127.0.0.1:9000/test-bucket";
     // Unset COOKIE_DOMAIN so supertest (which uses 127.0.0.1) receives the
     // guest-token cookie without a Domain restriction. The .env default
     // "localhost" causes a domain mismatch and the cookie is never sent back.
@@ -113,7 +119,7 @@ describe("Wompi webhook E2E", () => {
       .send(event.body);
   }
 
-  it("full flow: add to cart → create order → webhook APPROVED → stock decremented", async () => {
+  it("reserves at checkout and consumes APPROVED inventory without a second decrement", async () => {
     const server = app.getHttpServer();
 
     const product = await prisma.product.findFirstOrThrow({
@@ -147,6 +153,14 @@ describe("Wompi webhook E2E", () => {
       })
       .expect(201);
     const reference: string = orderRes.body.reference;
+    expect(
+      await prisma.product.findUniqueOrThrow({ where: { id: product.id } }),
+    ).toMatchObject({ stockQuantity: startStock - 2 });
+    expect(
+      await prisma.inventoryReservation.findFirstOrThrow({
+        where: { order: { reference } },
+      }),
+    ).toMatchObject({ status: "active" });
 
     // 3. Get intent (sanity)
     await agent.post(`/store/payments/intent/${reference}`).expect(201);
@@ -175,6 +189,11 @@ describe("Wompi webhook E2E", () => {
       where: { id: product.id },
     });
     expect(updated.stockQuantity).toBe(startStock - 2);
+    expect(
+      await prisma.inventoryReservation.findFirstOrThrow({
+        where: { order: { reference } },
+      }),
+    ).toMatchObject({ status: "consumed", expiresAt: null });
 
     // 6. Idempotency — send same webhook again, stock unchanged
     await postWompiEvent(approved).expect(201);
@@ -184,67 +203,72 @@ describe("Wompi webhook E2E", () => {
     expect(afterReplay.stockQuantity).toBe(startStock - 2);
   });
 
-  it("lets APPROVED win across Wompi retries and ignores a later decline", async () => {
+  it("releases a checkout reservation exactly once when Wompi declines", async () => {
     const product = await prisma.product.findFirstOrThrow({
       where: { status: "published" },
     });
     const startStock = product.stockQuantity;
-    const total = product.priceCop;
-    const reference = `WOMPI-RETRY-${Date.now()}`;
-    const order = await prisma.order.create({
-      data: {
-        reference,
-        status: "pending",
-        subtotal: total,
-        shippingCost: 0,
-        total,
-        shippingAddress: { fullName: "Retry Test", city: "Medellín" },
-        shippingMethod: "Pickup",
-        items: {
-          create: {
-            productId: product.id,
-            nameSnapshot: product.name,
-            quantity: 1,
-            unitPriceSnapshot: product.priceCop,
-          },
-        },
-        payment: {
-          create: {
-            provider: "wompi",
-            status: "pending",
-            amount: total,
-            currency: "COP",
-          },
-        },
-      },
+    const zone = await prisma.shippingZone.findFirstOrThrow({
+      where: { isPickup: false },
     });
-    const amountInCents = total * 100;
+    const agent = request.agent(app.getHttpServer());
+    await agent
+      .post("/store/cart/items")
+      .send({ productId: product.id, quantity: 1 })
+      .expect(201);
+    const checkout = await agent
+      .post("/store/orders")
+      .send({
+        shippingZoneId: zone.id,
+        shippingAddress: {
+          fullName: "Decline Test",
+          phone: "3001112222",
+          address: "Calle 2",
+          city: "Medellín",
+        },
+        guestEmail: "decline@guest.com",
+        guestPhone: "3001112222",
+      })
+      .expect(201);
+    const reference = checkout.body.reference as string;
+    const orderId = checkout.body.id as string;
+    const amountInCents = checkout.body.total * 100;
+    expect(
+      await prisma.product.findUniqueOrThrow({ where: { id: product.id } }),
+    ).toMatchObject({ stockQuantity: startStock - 1 });
 
-    await postWompiEvent(
-      wompiEvent(reference, "DECLINED", `${order.id}-declined`, amountInCents),
-    ).expect(201);
-    expect((await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).status)
-      .toBe("cancelled");
+    const declined = wompiEvent(
+      reference,
+      "DECLINED",
+      `${orderId}-declined`,
+      amountInCents,
+    );
+    await postWompiEvent(declined).expect(201);
 
-    await postWompiEvent(
-      wompiEvent(reference, "APPROVED", `${order.id}-approved`, amountInCents),
-    ).expect(201);
-    expect((await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).status)
-      .toBe("paid");
-    expect((await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } })).status)
-      .toBe("approved");
-    expect((await prisma.product.findUniqueOrThrow({ where: { id: product.id } })).stockQuantity)
-      .toBe(startStock - 1);
+    expect(
+      await prisma.order.findUniqueOrThrow({ where: { id: orderId } }),
+    ).toMatchObject({ status: "cancelled" });
+    expect(
+      await prisma.payment.findUniqueOrThrow({ where: { orderId } }),
+    ).toMatchObject({ status: "declined" });
+    expect(
+      await prisma.inventoryReservation.findFirstOrThrow({
+        where: { orderId },
+      }),
+    ).toMatchObject({ status: "released", expiresAt: null });
+    expect(
+      await prisma.product.findUniqueOrThrow({ where: { id: product.id } }),
+    ).toMatchObject({ stockQuantity: startStock });
 
-    await postWompiEvent(
-      wompiEvent(reference, "DECLINED", `${order.id}-late-decline`, amountInCents),
-    ).expect(201);
-    expect((await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).status)
-      .toBe("paid");
-    expect((await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } })).status)
-      .toBe("approved");
-    expect((await prisma.product.findUniqueOrThrow({ where: { id: product.id } })).stockQuantity)
-      .toBe(startStock - 1);
+    await postWompiEvent(declined).expect(201);
+    expect(
+      await prisma.product.findUniqueOrThrow({ where: { id: product.id } }),
+    ).toMatchObject({ stockQuantity: startStock });
+    expect(
+      await prisma.inventoryMovement.count({
+        where: { orderId, type: "release" },
+      }),
+    ).toBe(1);
   });
 
   it("webhook with invalid checksum returns 401", async () => {

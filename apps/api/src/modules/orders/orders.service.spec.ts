@@ -55,12 +55,12 @@ describe("OrdersService.createFromCart", () => {
           productName: "X",
           productSlug: "x",
           productImageUrl: null,
-          quantity: 2,
+          quantity: 9,
           unitPriceSnapshot: 50000,
-          lineTotal: 100000,
+          lineTotal: 450000,
         },
       ],
-      subtotal: 100000,
+      subtotal: 450000,
     } as any);
     shipping.findById.mockResolvedValueOnce({
       id: "z1",
@@ -104,6 +104,23 @@ describe("OrdersService.createFromCart", () => {
     });
     const deleteMany = jest.fn().mockResolvedValueOnce({ count: 1 });
     const tx = {
+      $queryRaw: jest.fn().mockResolvedValueOnce([{ acquired: 1 }]),
+      cart: {
+        findFirst: jest.fn().mockResolvedValueOnce({
+          id: "c1",
+          customerId: "u1",
+          guestToken: null,
+          items: [
+            {
+              id: "ci1",
+              productId: "p1",
+              quantity: 2,
+              unitPriceSnapshot: 50000,
+              product: { name: "X" },
+            },
+          ],
+        }),
+      },
       order: { create: orderCreate },
       payment: { create: paymentCreate },
       cartItem: { deleteMany },
@@ -162,6 +179,16 @@ describe("OrdersService.createFromCart", () => {
       [{ orderItemId: "oi1", productId: "p1", quantity: 2 }],
       new Date("2026-09-01T12:30:00.000Z"),
     );
+    expect(tx.$queryRaw).toHaveBeenCalledTimes(1);
+    expect(tx.cart.findFirst).toHaveBeenCalledWith({
+      where: { id: "c1", customerId: "u1" },
+      include: {
+        items: {
+          include: { product: { select: { name: true } } },
+          orderBy: { id: "asc" },
+        },
+      },
+    });
     expect(prisma.product.findMany).not.toHaveBeenCalled();
     expect(paymentCreate.mock.invocationCallOrder[0]).toBeLessThan(
       (inventory.reserve as jest.Mock).mock.invocationCallOrder[0],
@@ -219,6 +246,23 @@ describe("OrdersService.createFromCart", () => {
     });
     (prisma.$transaction as any).mockImplementationOnce(async (fn: any) =>
       fn({
+        $queryRaw: jest.fn().mockResolvedValueOnce([{ acquired: 1 }]),
+        cart: {
+          findFirst: jest.fn().mockResolvedValueOnce({
+            id: "c1",
+            customerId: null,
+            guestToken: "guest-token-1",
+            items: [
+              {
+                id: "ci1",
+                productId: "p1",
+                quantity: 1,
+                unitPriceSnapshot: 50000,
+                product: { name: "X" },
+              },
+            ],
+          }),
+        },
         order: { create: orderCreate },
         payment: {
           create: jest.fn().mockResolvedValueOnce({
@@ -246,15 +290,49 @@ describe("OrdersService.createFromCart", () => {
     expect(JSON.stringify(createData)).not.toContain("guest-token-1");
   });
 
-  it("rejects empty cart", async () => {
+  it("rejects when the cart becomes empty before its transaction acquires the lock", async () => {
     cart.getForUser.mockResolvedValueOnce({
       id: "c1",
-      items: [],
-      subtotal: 0,
+      items: [
+        {
+          id: "stale-ci1",
+          productId: "p1",
+          productName: "X",
+          quantity: 1,
+          unitPriceSnapshot: 50000,
+          lineTotal: 50000,
+        },
+      ],
+      subtotal: 50000,
     } as any);
+    shipping.findById.mockResolvedValueOnce({
+      id: "z1",
+      name: "Z",
+      cities: [],
+      priceCop: 10000,
+      isPickup: false,
+      createdAt: new Date(),
+    } as any);
+    const orderCreate = jest.fn();
+    (prisma.$transaction as any).mockImplementationOnce(async (fn: any) =>
+      fn({
+        $queryRaw: jest.fn().mockResolvedValueOnce([{ acquired: 1 }]),
+        cart: {
+          findFirst: jest.fn().mockResolvedValueOnce({
+            id: "c1",
+            customerId: "u1",
+            guestToken: null,
+            items: [],
+          }),
+        },
+        order: { create: orderCreate },
+      }),
+    );
+
     await expect(
       svc.createFromCart({ userId: "u1", guestToken: null }, dto),
     ).rejects.toBeInstanceOf(BadRequestException);
+    expect(orderCreate).not.toHaveBeenCalled();
   });
 
   it("returns the reservation's 409 OUT_OF_STOCK and leaves cart cleanup to a successful transaction", async () => {
@@ -293,6 +371,30 @@ describe("OrdersService.createFromCart", () => {
       createdAt: new Date(),
     } as any);
     const tx = {
+      $queryRaw: jest.fn().mockResolvedValueOnce([{ acquired: 1 }]),
+      cart: {
+        findFirst: jest.fn().mockResolvedValueOnce({
+          id: "c1",
+          customerId: "u1",
+          guestToken: null,
+          items: [
+            {
+              id: "ci1",
+              productId: "p1",
+              quantity: 1,
+              unitPriceSnapshot: 50000,
+              product: { name: "X" },
+            },
+            {
+              id: "ci2",
+              productId: "p2",
+              quantity: 2,
+              unitPriceSnapshot: 40000,
+              product: { name: "Y" },
+            },
+          ],
+        }),
+      },
       order: {
         create: jest.fn().mockResolvedValueOnce({
           id: "o1",
