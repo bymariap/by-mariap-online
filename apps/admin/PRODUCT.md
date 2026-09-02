@@ -25,18 +25,18 @@ El producto reúne en una sola operación interna el comercio de productos, la a
 - La interfaz y la terminología operativa están en español.
 - Los importes se expresan en pesos colombianos (COP).
 - El volumen inicial esperado es bajo o medio: menos de 50 pedidos diarios.
-- El trabajo principal sobre pedidos es avanzar `paid → preparing → shipped → delivered` y localizar pedidos por referencia o cliente para soporte.
-- Wompi es la única autoridad para resolver `pending → paid` o `pending → cancelled`; el personal administrativo no confirma ni rechaza pagos manualmente.
+- El trabajo principal sobre pedidos es avanzar `paid → preparing → shipped → delivered`, resolver casos `payment_review` y localizar pedidos por referencia o cliente para soporte.
+- Wompi es la única autoridad para declarar un pago aprobado o fallido; el personal administrativo puede cancelar la orden y registrar un reembolso ya ejecutado, pero no inventar ni modificar el resultado financiero del proveedor.
 - Administración y finanzas trabajan sobre el mismo dominio de pedidos, con capacidades determinadas por permisos.
 
 ## Capabilities and Constraints
 
 - El panel existente usa React, TypeScript, Vite, React Router y TanStack Query; el backend usa NestJS y Prisma.
 - El backend es la autoridad de autenticación, permisos y transiciones válidas de estado.
-- La primera versión del módulo de pedidos incluye listado paginado, búsqueda, filtros, detalle, resumen seguro del pago y transiciones permitidas.
+- El MVP del módulo de pedidos incluye listado paginado, búsqueda, filtros, detalle, resumen seguro del pago, reserva y expiración de inventario, transiciones permitidas, cancelación administrativa y registro manual de reembolsos.
 - El detalle de un pedido debe proteger los datos personales del comprador tanto para usuarios autenticados como para invitados.
-- Número de guía, integración con transportadora, devoluciones, factura imprimible, reserva de inventario, expiración de órdenes y correos transaccionales quedan fuera de esta primera versión.
-- La cancelación manual queda fuera de la primera versión hasta que existan motivo, auditoría, política de devolución de inventario y proceso de reembolso.
+- La reserva, expiración, cancelación, devolución de inventario y registro de reembolso siguen la especificación `docs/superpowers/specs/2026-09-01-payments-inventory-mvp-closure-design.md`.
+- Número de guía, integración con transportadora, devoluciones posteriores al envío, factura imprimible, reembolso automático y correos transaccionales quedan fuera del MVP.
 - La superficie debe ser operable tanto en escritorio como en pantallas móviles sin perder acciones esenciales.
 
 ## Brand Commitments
