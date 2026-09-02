@@ -1,7 +1,11 @@
 import type {
+  InventoryShortageLineDTO,
   OrderAdminDTO,
   OrderPageDTO,
+  OrderReservationSummaryDTO,
+  OrderCancellationSummaryDTO,
   PaymentSummaryDTO,
+  PaymentRefundSummaryDTO,
 } from "@bymariap/types";
 
 describe("shared order contracts", () => {
@@ -55,5 +59,60 @@ describe("shared order contracts", () => {
     } as Pick<OrderAdminDTO, "payment" | "allowedNextStatuses">;
 
     expect(detail.payment).not.toHaveProperty("rawPayload");
+  });
+
+  it("models reservation, cancellation, shortages, and refund evidence without internal payloads", () => {
+    const reservation: OrderReservationSummaryDTO = {
+      status: "active",
+      expiresAt: "2026-09-01T12:30:00.000Z",
+    };
+    const cancellation: OrderCancellationSummaryDTO = {
+      source: "provider",
+      reason: "Payment was cancelled",
+      cancelledAt: "2026-09-01T12:01:00.000Z",
+    };
+    const shortages: InventoryShortageLineDTO[] = [
+      {
+        productId: "product-1",
+        productName: "Serum",
+        required: 3,
+        available: 1,
+        missing: 2,
+      },
+    ];
+    const refund: PaymentRefundSummaryDTO = {
+      reference: "refund-1",
+      note: "Customer request",
+      actorId: "admin-1",
+      createdAt: "2026-09-01T12:02:00.000Z",
+    };
+    const detail: Pick<
+      OrderAdminDTO,
+      "payment" | "reservation" | "cancellation" | "shortages" | "refund"
+    > = {
+      payment: {
+        provider: "wompi",
+        status: "refunded",
+        providerTxId: "tx-1",
+        amount: 120000,
+        currency: "COP",
+        updatedAt: "2026-09-01T12:02:00.000Z",
+      },
+      reservation,
+      cancellation,
+      shortages,
+      refund,
+    };
+
+    expect(detail.reservation).toEqual(reservation);
+    expect(detail.cancellation).not.toHaveProperty("rawPayload");
+    expect(detail.shortages[0]).toEqual({
+      productId: "product-1",
+      productName: "Serum",
+      required: 3,
+      available: 1,
+      missing: 2,
+    });
+    expect(detail.refund).not.toHaveProperty("rawPayload");
   });
 });

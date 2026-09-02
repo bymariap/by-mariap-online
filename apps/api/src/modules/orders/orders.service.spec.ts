@@ -91,7 +91,16 @@ describe("OrdersService.createFromCart", () => {
     (prisma.$transaction as any).mockImplementationOnce(async (fn: any) =>
       fn({
         order: { create: orderCreate },
-        payment: { create: jest.fn().mockResolvedValueOnce({}) },
+        payment: {
+          create: jest.fn().mockResolvedValueOnce({
+            provider: "wompi",
+            status: "pending",
+            providerTxId: null,
+            amount: 110000,
+            currency: "COP",
+            updatedAt: new Date("2026-08-22T12:00:00.000Z"),
+          }),
+        },
         cartItem: { deleteMany: jest.fn().mockResolvedValueOnce({}) },
       }),
     );
@@ -163,7 +172,16 @@ describe("OrdersService.createFromCart", () => {
     (prisma.$transaction as any).mockImplementationOnce(async (fn: any) =>
       fn({
         order: { create: orderCreate },
-        payment: { create: jest.fn().mockResolvedValueOnce({}) },
+        payment: {
+          create: jest.fn().mockResolvedValueOnce({
+            provider: "wompi",
+            status: "pending",
+            providerTxId: null,
+            amount: 60000,
+            currency: "COP",
+            updatedAt: new Date("2026-08-22T12:00:00.000Z"),
+          }),
+        },
         cartItem: { deleteMany: jest.fn().mockResolvedValueOnce({}) },
       }),
     );
@@ -301,6 +319,15 @@ const adminOrder = {
 };
 
 describe("ListOrdersQueryDto", () => {
+  it.each(["expired", "payment_review"])(
+    "accepts the %s lifecycle status",
+    async (status) => {
+      const dto = plainToInstance(ListOrdersQueryDto, { status });
+
+      expect(await validate(dto)).toHaveLength(0);
+    },
+  );
+
   it.each([
     [{ page: "0" }],
     [{ pageSize: "101" }],
@@ -489,6 +516,54 @@ describe("OrdersService.findAdminById", () => {
     expect(out.payment).not.toHaveProperty("rawPayload");
   });
 
+  it("serializes contract summaries with ISO dates and never leaks internal payment data", async () => {
+    (prisma.order as any).findUnique.mockResolvedValueOnce({
+      ...adminOrder,
+      cancellationSource: "provider",
+      cancellationReason: "Payment was cancelled",
+      cancelledAt: new Date("2026-09-01T12:01:00.000Z"),
+      reservations: [
+        {
+          status: "active",
+          expiresAt: new Date("2026-09-01T12:30:00.000Z"),
+        },
+      ],
+      payment: {
+        ...adminOrder.payment,
+        status: "refunded",
+        refund: {
+          reference: "refund-1",
+          note: "Customer request",
+          actorId: "admin-1",
+          createdAt: new Date("2026-09-01T12:02:00.000Z"),
+          rawPayload: { secret: "must-not-leak" },
+        },
+      },
+    });
+
+    const out = await svc.findAdminById("o1");
+
+    expect(out.reservation).toEqual({
+      status: "active",
+      expiresAt: "2026-09-01T12:30:00.000Z",
+    });
+    expect(out.cancellation).toEqual({
+      source: "provider",
+      reason: "Payment was cancelled",
+      cancelledAt: "2026-09-01T12:01:00.000Z",
+    });
+    expect(out.shortages).toEqual([]);
+    expect(out.refund).toEqual({
+      reference: "refund-1",
+      note: "Customer request",
+      actorId: "admin-1",
+      createdAt: "2026-09-01T12:02:00.000Z",
+    });
+    expect(out).not.toHaveProperty("guestAccessTokenHash");
+    expect(out.payment).not.toHaveProperty("rawPayload");
+    expect(out.refund).not.toHaveProperty("rawPayload");
+  });
+
   it("builds guest identity from the shipping name and returns 404 when absent", async () => {
     (prisma.order as any).findUnique.mockResolvedValueOnce({
       ...adminOrder,
@@ -564,7 +639,22 @@ describe("OrdersService buyer access", () => {
     });
     expect(prisma.order.findUnique).toHaveBeenNthCalledWith(2, {
       where: { reference: "BMR-1" },
-      include: { items: true },
+      include: expect.objectContaining({
+        items: true,
+        payment: {
+          select: {
+            provider: true,
+            status: true,
+            providerTxId: true,
+            amount: true,
+            currency: true,
+            updatedAt: true,
+          },
+        },
+        reservations: expect.objectContaining({
+          select: { status: true, expiresAt: true },
+        }),
+      }),
     });
   });
 
@@ -633,7 +723,22 @@ describe("OrdersService buyer access", () => {
     });
     expect(prisma.order.findUnique).toHaveBeenNthCalledWith(2, {
       where: { id: "o1" },
-      include: { items: true },
+      include: expect.objectContaining({
+        items: true,
+        payment: {
+          select: {
+            provider: true,
+            status: true,
+            providerTxId: true,
+            amount: true,
+            currency: true,
+            updatedAt: true,
+          },
+        },
+        reservations: expect.objectContaining({
+          select: { status: true, expiresAt: true },
+        }),
+      }),
     });
   });
 

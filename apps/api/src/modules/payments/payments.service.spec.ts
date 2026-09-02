@@ -213,8 +213,12 @@ describe("PaymentsService.processWebhook", () => {
     expect(db.product.update).not.toHaveBeenCalled();
   });
 
-  it("maps DECLINED to cancelled order", async () => {
-    const { body } = makeEvent("DECLINED");
+  it.each([
+    ["DECLINED", "declined"],
+    ["VOIDED", "voided"],
+    ["ERROR", "error"],
+  ])("maps %s to the matching persisted payment status", async (providerStatus, paymentStatus) => {
+    const { body } = makeEvent(providerStatus);
     const db = webhookDb();
     (prisma.$transaction as any).mockImplementationOnce(async (fn: any) => fn(db));
 
@@ -226,7 +230,7 @@ describe("PaymentsService.processWebhook", () => {
     });
     expect(db.payment.updateMany).toHaveBeenCalledWith(expect.objectContaining({
       where: { orderId: "o1", status: { not: "approved" } },
-      data: expect.objectContaining({ status: "declined" }),
+      data: expect.objectContaining({ status: paymentStatus }),
     }));
   });
 

@@ -8,6 +8,7 @@ import { PrismaService } from "../../prisma/prisma.service";
 import { WompiClient } from "./wompi.client";
 import { computeEventSignature } from "./wompi.crypto";
 import { OrderBuyer, OrdersService } from "../orders/orders.service";
+import { PaymentStatus } from "@prisma/client";
 
 @Injectable()
 export class PaymentsService {
@@ -132,11 +133,7 @@ export class PaymentsService {
           where: { orderId: order.id },
           data: { status: "approved", providerTxId: tx.id, rawPayload: body },
         });
-      } else if (
-        wompiStatus === "DECLINED" ||
-        wompiStatus === "VOIDED" ||
-        wompiStatus === "ERROR"
-      ) {
+      } else if (isRejectedWompiStatus(wompiStatus)) {
         if (
           !["paid", "preparing", "shipped", "delivered"].includes(
             order.status,
@@ -149,7 +146,7 @@ export class PaymentsService {
           await db.payment.updateMany({
             where: { orderId: order.id, status: { not: "approved" } },
             data: {
-              status: wompiStatus.toLowerCase(),
+              status: REJECTED_WOMPI_PAYMENT_STATUS[wompiStatus],
               providerTxId: tx.id,
               rawPayload: body,
             },
@@ -165,6 +162,18 @@ export class PaymentsService {
       });
     });
   }
+}
+
+const REJECTED_WOMPI_PAYMENT_STATUS = {
+  DECLINED: "declined",
+  VOIDED: "voided",
+  ERROR: "error",
+} as const satisfies Record<string, PaymentStatus>;
+
+function isRejectedWompiStatus(
+  status: string,
+): status is keyof typeof REJECTED_WOMPI_PAYMENT_STATUS {
+  return status in REJECTED_WOMPI_PAYMENT_STATUS;
 }
 
 function stripPrefix(path: string): string {

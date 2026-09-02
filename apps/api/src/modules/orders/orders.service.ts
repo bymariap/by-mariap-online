@@ -14,7 +14,7 @@ import { ShippingService } from "../shipping/shipping.service";
 import { CreateOrderDto } from "./dto/create-order.dto";
 import { OrderStatus } from "@prisma/client";
 import { fromZonedTime } from "date-fns-tz";
-import type { OrderAdminDTO, OrderPageDTO } from "@bymariap/types";
+import type { OrderAdminDTO, OrderDTO, OrderPageDTO } from "@bymariap/types";
 import {
   hashGuestAccessToken,
   matchesGuestAccessToken,
@@ -110,7 +110,7 @@ export class OrdersService {
         include: { items: true },
       });
 
-      await tx.payment.create({
+      const payment = await tx.payment.create({
         data: {
           orderId: order.id,
           provider: "wompi",
@@ -122,7 +122,7 @@ export class OrdersService {
 
       await tx.cartItem.deleteMany({ where: { cartId: cart.id } });
 
-      return this.shape(order);
+      return this.shape({ ...order, payment, reservations: [] });
     });
   }
 
@@ -137,7 +137,7 @@ export class OrdersService {
   async listForUser(userId: string) {
     const rows = await this.prisma.order.findMany({
       where: { customerId: userId },
-      include: { items: true },
+      include: this.buyerOrderRelations,
       orderBy: { createdAt: "desc" },
     });
     return rows.map((o) => this.shape(o));
@@ -207,6 +207,9 @@ export class OrdersService {
         total: true,
         shippingAddress: true,
         shippingMethod: true,
+        cancellationSource: true,
+        cancellationReason: true,
+        cancelledAt: true,
         createdAt: true,
         updatedAt: true,
         items: {
@@ -229,7 +232,21 @@ export class OrdersService {
             amount: true,
             currency: true,
             updatedAt: true,
+            refund: {
+              select: {
+                reference: true,
+                note: true,
+                actorId: true,
+                createdAt: true,
+              },
+            },
           },
+        },
+        reservations: {
+          where: { status: { in: ["active", "consumed"] } },
+          orderBy: { createdAt: "desc" },
+          take: 1,
+          select: { status: true, expiresAt: true },
         },
       },
     });
@@ -347,6 +364,10 @@ export class OrdersService {
       updatedAt: order.updatedAt.toISOString(),
       customer: this.shapeAdminCustomer(order),
       payment: this.shapeAdminPayment(order.payment),
+      reservation: this.shapeReservation(order.reservations?.[0]),
+      cancellation: this.shapeCancellation(order),
+      shortages: [],
+      refund: this.shapeRefund(order.payment?.refund),
       allowedNextStatuses: ADMIN_TRANSITIONS[order.status as OrderStatus],
     };
   }
@@ -383,7 +404,7 @@ export class OrdersService {
     };
   }
 
-  private shape(order: any) {
+  private shape(order: any): OrderDTO {
     return {
       id: order.id,
       reference: order.reference,
@@ -403,8 +424,10 @@ export class OrdersService {
         quantity: it.quantity,
         unitPriceSnapshot: it.unitPriceSnapshot,
       })),
-      createdAt: order.createdAt,
-      updatedAt: order.updatedAt,
+      payment: this.shapeAdminPayment(order.payment),
+      reservation: this.shapeReservation(order.reservations?.[0]),
+      createdAt: order.createdAt.toISOString(),
+      updatedAt: order.updatedAt.toISOString(),
     };
   }
 
@@ -420,7 +443,7 @@ export class OrdersService {
 
     const order = await this.prisma.order.findUnique({
       where,
-      include: { items: true },
+      include: this.buyerOrderRelations,
     });
     if (!order) throw new NotFoundException();
     return this.shape(order);
@@ -440,6 +463,53 @@ export class OrdersService {
         );
     if (!allowed) throw new NotFoundException();
   }
+
+  private readonly buyerOrderRelations = {
+    items: true,
+    payment: {
+      select: {
+        provider: true,
+        status: true,
+        providerTxId: true,
+        amount: true,
+        currency: true,
+        updatedAt: true,
+      },
+    },
+    reservations: {
+      where: { status: { in: ["active", "consumed"] } },
+      orderBy: { createdAt: "desc" },
+      take: 1,
+      select: { status: true, expiresAt: true },
+    },
+  } satisfies Prisma.OrderInclude;
+
+  private shapeReservation(reservation: any) {
+    if (!reservation) return null;
+    return {
+      status: reservation.status,
+      expiresAt: reservation.expiresAt?.toISOString() ?? null,
+    };
+  }
+
+  private shapeCancellation(order: any) {
+    if (!order.cancellationSource || !order.cancelledAt) return null;
+    return {
+      source: order.cancellationSource,
+      reason: order.cancellationReason,
+      cancelledAt: order.cancelledAt.toISOString(),
+    };
+  }
+
+  private shapeRefund(refund: any) {
+    if (!refund) return null;
+    return {
+      reference: refund.reference,
+      note: refund.note,
+      actorId: refund.actorId,
+      createdAt: refund.createdAt.toISOString(),
+    };
+  }
 }
 
 const ADMIN_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
@@ -449,6 +519,8 @@ const ADMIN_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
   shipped: ["delivered"],
   delivered: [],
   cancelled: [],
+  expired: [],
+  payment_review: [],
 };
 
 export function isValidAdminTransition(
