@@ -110,7 +110,6 @@ describe("Wompi webhook E2E", () => {
   function postWompiEvent(event: ReturnType<typeof wompiEvent>) {
     return request(app.getHttpServer())
       .post("/webhooks/wompi")
-      .set("X-Event-Checksum", event.checksum)
       .send(event.body);
   }
 
@@ -251,7 +250,6 @@ describe("Wompi webhook E2E", () => {
   it("webhook with invalid checksum returns 401", async () => {
     await request(app.getHttpServer())
       .post("/webhooks/wompi")
-      .set("X-Event-Checksum", "wrong")
       .send({
         event: "x",
         data: { transaction: {} },

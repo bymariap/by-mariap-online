@@ -35,7 +35,10 @@ vi.mock("@/lib/api/client", () => ({
   },
   ApiError,
 }));
-vi.mock("@/lib/wompi", () => ({ buildWompiRedirectUrl }));
+vi.mock("@/lib/wompi", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/wompi")>()),
+  buildWompiRedirectUrl,
+}));
 
 function renderPage() {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -83,7 +86,7 @@ describe("CheckoutPage", () => {
         reference: "ORDER-123",
         integritySignature: "signed-by-backend",
       }),
-      expect.stringContaining("/checkout/confirmacion?id=ORDER-123"),
+      expect.stringContaining("/checkout/confirmacion?orderRef=ORDER-123"),
     );
     expect(window.location.hash).toBe("#wompi");
   });
@@ -111,7 +114,9 @@ describe("CheckoutPage", () => {
       expect(apiGet).toHaveBeenCalledWith("/store/orders/ORDER-123");
     });
     expect(buildWompiRedirectUrl).not.toHaveBeenCalled();
-    expect(routerPush).toHaveBeenCalledWith("/checkout/confirmacion?id=ORDER-123");
+    expect(routerPush).toHaveBeenCalledWith(
+      "/checkout/confirmacion?orderRef=ORDER-123",
+    );
   });
 
   it("reintenta solo el intent de una orden que sigue pendiente", async () => {

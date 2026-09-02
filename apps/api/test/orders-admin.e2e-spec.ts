@@ -194,7 +194,6 @@ describe("Order admin authorization and state ownership E2E", () => {
     });
     await request(app.getHttpServer())
       .post("/webhooks/wompi")
-      .set("X-Event-Checksum", checksum)
       .send({
         event: "transaction.updated",
         data: {

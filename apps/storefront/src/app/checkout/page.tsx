@@ -11,7 +11,10 @@ import { api, ApiError } from "@/lib/api/client";
 import { endpoints } from "@/lib/api/endpoints";
 import { useCart } from "@/lib/cart/hooks";
 import { useMe } from "@/lib/auth/hooks";
-import { buildWompiRedirectUrl } from "@/lib/wompi";
+import {
+  buildStorefrontReturnUrl,
+  buildWompiRedirectUrl,
+} from "@/lib/wompi";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Separator } from "@/components/ui/separator";
@@ -83,7 +86,7 @@ export default function CheckoutPage() {
 
   function redirectToWompi(intent: PaymentIntentDTO, reference: string) {
     const siteUrl = process.env.NEXT_PUBLIC_SITE_URL ?? window.location.origin;
-    const redirectUrl = `${siteUrl}/checkout/confirmacion?id=${reference}`;
+    const redirectUrl = buildStorefrontReturnUrl(siteUrl, reference);
     window.location.href = buildWompiRedirectUrl(intent, redirectUrl);
   }
 
@@ -94,7 +97,9 @@ export default function CheckoutPage() {
       if (currentOrder.status !== "pending") {
         setPendingOrderReference(null);
         toast.info("El pago ya fue actualizado. Consulta el estado de tu pedido.");
-        router.push(`/checkout/confirmacion?id=${reference}`);
+        router.push(
+          `/checkout/confirmacion?orderRef=${encodeURIComponent(reference)}`,
+        );
         return;
       }
       toast.error(

@@ -28,10 +28,11 @@ export class PaymentsService {
     });
   }
 
-  async processWebhook(body: any, headerChecksum: string): Promise<void> {
+  async processWebhook(body: any): Promise<void> {
     const eventSecret = process.env.WOMPI_EVENT_SECRET;
     if (!eventSecret) throw new Error("WOMPI_EVENT_SECRET not configured");
 
+    const providedChecksum = body.signature?.checksum;
     const properties = (body.signature?.properties ?? []) as string[];
     const propertyValues = properties.map((path) => ({
       path,
@@ -44,7 +45,10 @@ export class PaymentsService {
       eventSecret,
     });
 
-    if (expected !== headerChecksum) {
+    if (
+      typeof providedChecksum !== "string" ||
+      expected !== providedChecksum
+    ) {
       throw new UnauthorizedException("Invalid Wompi signature");
     }
 
@@ -70,7 +74,7 @@ export class PaymentsService {
         WITH event_lock AS (
           SELECT pg_advisory_xact_lock(
             hashtext('wompi'),
-            hashtext(${headerChecksum})
+            hashtext(${providedChecksum})
           )
         )
         SELECT 1::int AS "acquired" FROM event_lock
@@ -78,7 +82,7 @@ export class PaymentsService {
 
       const existing = await db.webhookLog.findUnique({
         where: {
-          provider_eventKey: { provider: "wompi", eventKey: headerChecksum },
+          provider_eventKey: { provider: "wompi", eventKey: providedChecksum },
         },
         select: { processedAt: true },
       });
@@ -87,7 +91,7 @@ export class PaymentsService {
         await db.webhookLog.create({
           data: {
             provider: "wompi",
-            eventKey: headerChecksum,
+            eventKey: providedChecksum,
             eventType: body.event ?? "unknown",
             rawPayload: body,
           },
@@ -155,7 +159,7 @@ export class PaymentsService {
 
       await db.webhookLog.update({
         where: {
-          provider_eventKey: { provider: "wompi", eventKey: headerChecksum },
+          provider_eventKey: { provider: "wompi", eventKey: providedChecksum },
         },
         data: { processedAt: new Date() },
       });

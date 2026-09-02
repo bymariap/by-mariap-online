@@ -152,9 +152,22 @@ describe("PaymentsService.processWebhook", () => {
   it("rejects when signature invalid", async () => {
     const { body } = makeEvent("APPROVED");
     body.signature.checksum = "bad";
-    await expect(svc.processWebhook(body, "bad")).rejects.toBeInstanceOf(
+    await expect(svc.processWebhook(body)).rejects.toBeInstanceOf(
       UnauthorizedException,
     );
+  });
+
+  it("accepts the checksum from the Wompi event body without a custom header", async () => {
+    const { body } = makeEvent("APPROVED");
+    const db = webhookDb();
+    (prisma.$transaction as any).mockImplementationOnce(async (fn: any) => fn(db));
+
+    await svc.processWebhook(body);
+
+    expect(db.order.updateMany).toHaveBeenCalledWith({
+      where: { id: "o1", status: { in: ["pending", "cancelled"] } },
+      data: { status: "paid" },
+    });
   });
 
   it("marks paid and decrements stock atomically", async () => {
@@ -170,7 +183,7 @@ describe("PaymentsService.processWebhook", () => {
     });
     (prisma.$transaction as any).mockImplementationOnce(async (fn: any) => fn(db));
 
-    await svc.processWebhook(body, checksum);
+    await svc.processWebhook(body);
     expect(db.$queryRaw).toHaveBeenCalled();
     expect(db.webhookLog.update).toHaveBeenCalledWith({
       where: {
@@ -190,22 +203,22 @@ describe("PaymentsService.processWebhook", () => {
   });
 
   it("does no work when another delivery already claimed the event", async () => {
-    const { body, checksum } = makeEvent("APPROVED");
+    const { body } = makeEvent("APPROVED");
     const db = webhookDb({ processedAt: new Date("2026-08-24T12:00:00.000Z") });
     (prisma.$transaction as any).mockImplementationOnce(async (fn: any) => fn(db));
 
-    await svc.processWebhook(body, checksum);
+    await svc.processWebhook(body);
 
     expect(db.order.findUnique).not.toHaveBeenCalled();
     expect(db.product.update).not.toHaveBeenCalled();
   });
 
   it("maps DECLINED to cancelled order", async () => {
-    const { body, checksum } = makeEvent("DECLINED");
+    const { body } = makeEvent("DECLINED");
     const db = webhookDb();
     (prisma.$transaction as any).mockImplementationOnce(async (fn: any) => fn(db));
 
-    await svc.processWebhook(body, checksum);
+    await svc.processWebhook(body);
 
     expect(db.order.updateMany).toHaveBeenCalledWith({
       where: { id: "o1", status: "pending" },
@@ -218,7 +231,7 @@ describe("PaymentsService.processWebhook", () => {
   });
 
   it("lets a later APPROVED retry recover a previously cancelled order", async () => {
-    const { body, checksum } = makeEvent("APPROVED", "BMR-1", "tx_retry");
+    const { body } = makeEvent("APPROVED", "BMR-1", "tx_retry");
     const db = webhookDb({
       order: {
         id: "o1",
@@ -230,7 +243,7 @@ describe("PaymentsService.processWebhook", () => {
     });
     (prisma.$transaction as any).mockImplementationOnce(async (fn: any) => fn(db));
 
-    await svc.processWebhook(body, checksum);
+    await svc.processWebhook(body);
 
     expect(db.order.updateMany).toHaveBeenCalledWith({
       where: { id: "o1", status: { in: ["pending", "cancelled"] } },
@@ -243,25 +256,25 @@ describe("PaymentsService.processWebhook", () => {
   });
 
   it("does not downgrade an approved payment when a rejection arrives later", async () => {
-    const { body, checksum } = makeEvent("DECLINED", "BMR-1", "tx_declined");
+    const { body } = makeEvent("DECLINED", "BMR-1", "tx_declined");
     const db = webhookDb({
       order: { id: "o1", reference: "BMR-1", status: "paid", total: 100000, items: [] },
     });
     (prisma.$transaction as any).mockImplementationOnce(async (fn: any) => fn(db));
 
-    await svc.processWebhook(body, checksum);
+    await svc.processWebhook(body);
 
     expect(db.order.updateMany).not.toHaveBeenCalled();
     expect(db.payment.updateMany).not.toHaveBeenCalled();
   });
 
   it("uses the provider reference instead of an unsigned reference from the event body", async () => {
-    const { body, checksum } = makeEvent("APPROVED", "BMR-1", "tx_signed");
+    const { body } = makeEvent("APPROVED", "BMR-1", "tx_signed");
     body.data.transaction.reference = "BMR-OTHER-SAME-AMOUNT";
     const db = webhookDb();
     (prisma.$transaction as any).mockImplementationOnce(async (fn: any) => fn(db));
 
-    await svc.processWebhook(body, checksum);
+    await svc.processWebhook(body);
 
     expect(wompi.getTransaction).toHaveBeenCalledWith("tx_signed");
     expect(db.order.findUnique).toHaveBeenCalledWith({
@@ -274,7 +287,7 @@ describe("PaymentsService.processWebhook", () => {
     [9999999, "COP"],
     [10000000, "USD"],
   ])("rejects an approved transaction whose amount or currency does not match", async (amount, currency) => {
-    const { body, checksum } = makeEvent("APPROVED", "BMR-1", `tx_${currency}`, amount);
+    const { body } = makeEvent("APPROVED", "BMR-1", `tx_${currency}`, amount);
     body.data.transaction.currency = currency;
     wompi.getTransaction.mockResolvedValueOnce({
       id: `tx_${currency}`,
@@ -286,7 +299,7 @@ describe("PaymentsService.processWebhook", () => {
     const db = webhookDb();
     (prisma.$transaction as any).mockImplementationOnce(async (fn: any) => fn(db));
 
-    await expect(svc.processWebhook(body, checksum)).rejects.toBeInstanceOf(
+    await expect(svc.processWebhook(body)).rejects.toBeInstanceOf(
       BadRequestException,
     );
     expect(db.order.updateMany).not.toHaveBeenCalled();

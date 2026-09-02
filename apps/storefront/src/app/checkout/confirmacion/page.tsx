@@ -12,11 +12,12 @@ import { endpoints } from "@/lib/api/endpoints";
 import { OrderStatusPill } from "@/components/order-status-pill";
 import { Separator } from "@/components/ui/separator";
 import { formatCop, formatDate } from "@/lib/format";
+import { parseWompiReturnParams } from "@/lib/wompi";
 import type { OrderDTO } from "@bymariap/types";
 
 function ConfirmationContent() {
   const sp = useSearchParams();
-  const ref = sp.get("id");
+  const { orderReference: ref } = parseWompiReturnParams(sp);
 
   const order = useQuery<OrderDTO>({
     queryKey: ["order", ref],
@@ -29,7 +30,7 @@ function ConfirmationContent() {
     return (
       <div className="container py-20 text-center">
         <p className="text-sm font-body text-muted-foreground">
-          Falta el id de la orden.
+          Falta la referencia de la orden.
         </p>
       </div>
     );

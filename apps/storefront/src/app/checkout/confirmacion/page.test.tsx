@@ -12,7 +12,9 @@ const { apiGet, ApiError } = vi.hoisted(() => ({
     }
   },
 }));
-const searchParams = new URLSearchParams("id=ORDER-123");
+let searchParams = new URLSearchParams(
+  "orderRef=ORDER-123&id=transaction-123&env=test",
+);
 
 vi.mock("next/navigation", () => ({
   useSearchParams: () => searchParams,
@@ -53,6 +55,9 @@ function renderPage() {
 describe("ConfirmationPage", () => {
   beforeEach(() => {
     apiGet.mockReset();
+    searchParams = new URLSearchParams(
+      "orderRef=ORDER-123&id=transaction-123&env=test",
+    );
   });
   afterEach(() => {
     vi.useRealTimers();
@@ -68,6 +73,7 @@ describe("ConfirmationPage", () => {
     });
     expect(screen.getByText("Procesando tu pago…")).toBeInTheDocument();
     expect(apiGet).toHaveBeenCalledTimes(1);
+    expect(apiGet).toHaveBeenCalledWith("/store/orders/ORDER-123");
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(3000);
