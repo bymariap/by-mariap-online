@@ -20,6 +20,7 @@ import {
 import { ListOrdersQueryDto } from "./dto/list-orders-query.dto";
 import { OrderInventoryService } from "./order-inventory.service";
 import { readReservationTtlMinutes } from "./reservation-config";
+import { cartChangedError } from "./order-errors";
 
 export interface OrderBuyer {
   userId?: string;
@@ -139,7 +140,18 @@ export class OrdersService {
         expiresAt,
       );
 
-      await tx.cartItem.deleteMany({ where: { cartId: cart.id } });
+      for (const item of cart.items) {
+        const claimed = await tx.cartItem.deleteMany({
+          where: {
+            id: item.id,
+            cartId: cart.id,
+            productId: item.productId,
+            quantity: item.quantity,
+            unitPriceSnapshot: item.unitPriceSnapshot,
+          },
+        });
+        if (claimed.count !== 1) throw cartChangedError(item.id);
+      }
 
       return this.shape({
         ...order,

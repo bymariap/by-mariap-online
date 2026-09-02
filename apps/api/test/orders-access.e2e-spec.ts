@@ -255,6 +255,155 @@ describe("Order buyer access E2E", () => {
     ).toBe(1);
   });
 
+  it("keeps an item added after the checkout snapshot in the cart", async () => {
+    const [checkoutProduct, addedProduct] = await Promise.all([
+      prisma.product.create({
+        data: {
+          name: "Checkout snapshot add product",
+          slug: `checkout-snapshot-add-${Date.now()}`,
+          priceCop: 41000,
+          stockQuantity: 5,
+          status: "published",
+        },
+      }),
+      prisma.product.create({
+        data: {
+          name: "Concurrent added product",
+          slug: `concurrent-added-${Date.now()}`,
+          priceCop: 17000,
+          stockQuantity: 5,
+          status: "published",
+        },
+      }),
+    ]);
+    const agent = request.agent(app.getHttpServer());
+    await agent
+      .post("/store/cart/items")
+      .send({ productId: checkoutProduct.id, quantity: 1 })
+      .expect(201);
+    const releaseProduct = await holdProductRowLock(checkoutProduct.id);
+    const checkoutPromise = agent
+      .post("/store/orders")
+      .send({
+        ...orderPayload(),
+        guestEmail: "concurrent-add@example.test",
+        guestPhone: "3001212121",
+      })
+      .then((response) => response);
+
+    try {
+      await waitForBlockedProductMutation();
+      await agent
+        .post("/store/cart/items")
+        .send({ productId: addedProduct.id, quantity: 2 })
+        .expect(201);
+    } finally {
+      await releaseProduct();
+    }
+
+    const checkout = await checkoutPromise;
+    expect(checkout.status).toBe(201);
+    const cartAfter = await agent.get("/store/cart").expect(200);
+    expect(cartAfter.body.items).toEqual([
+      expect.objectContaining({
+        productId: addedProduct.id,
+        quantity: 2,
+        unitPriceSnapshot: 17000,
+      }),
+    ]);
+    expect(
+      await prisma.product.findUniqueOrThrow({
+        where: { id: checkoutProduct.id },
+        select: { stockQuantity: true },
+      }),
+    ).toEqual({ stockQuantity: 4 });
+    expect(
+      await prisma.product.findUniqueOrThrow({
+        where: { id: addedProduct.id },
+        select: { stockQuantity: true },
+      }),
+    ).toEqual({ stockQuantity: 5 });
+    expect(checkout.body.items).toEqual([
+      expect.objectContaining({ productId: checkoutProduct.id, quantity: 1 }),
+    ]);
+    expect(
+      await prisma.order.count({
+        where: { items: { some: { productId: checkoutProduct.id } } },
+      }),
+    ).toBe(1);
+  });
+
+  it("returns CART_CHANGED and rolls back checkout when a snapshotted item is updated", async () => {
+    const product = await prisma.product.create({
+      data: {
+        name: "Checkout snapshot update product",
+        slug: `checkout-snapshot-update-${Date.now()}`,
+        priceCop: 43000,
+        stockQuantity: 5,
+        status: "published",
+      },
+    });
+    const agent = request.agent(app.getHttpServer());
+    const initialCart = await agent
+      .post("/store/cart/items")
+      .send({ productId: product.id, quantity: 1 })
+      .expect(201);
+    const itemId = initialCart.body.items.find(
+      (item: { productId: string }) => item.productId === product.id,
+    ).id as string;
+    const releaseProduct = await holdProductRowLock(product.id);
+    const checkoutPromise = agent
+      .post("/store/orders")
+      .send({
+        ...orderPayload(),
+        guestEmail: "concurrent-update@example.test",
+        guestPhone: "3003434343",
+      })
+      .then((response) => response);
+
+    try {
+      await waitForBlockedProductMutation();
+      await agent
+        .patch(`/store/cart/items/${itemId}`)
+        .send({ quantity: 3 })
+        .expect(200);
+    } finally {
+      await releaseProduct();
+    }
+
+    const checkout = await checkoutPromise;
+    expect(checkout.status).toBe(409);
+    expect(checkout.body).toMatchObject({
+      code: "CART_CHANGED",
+      details: { itemId },
+    });
+    const cartAfter = await agent.get("/store/cart").expect(200);
+    expect(cartAfter.body.items).toEqual([
+      expect.objectContaining({ productId: product.id, quantity: 3 }),
+    ]);
+    expect(
+      await prisma.product.findUniqueOrThrow({
+        where: { id: product.id },
+        select: { stockQuantity: true },
+      }),
+    ).toEqual({ stockQuantity: 5 });
+    expect(
+      await prisma.order.count({
+        where: { items: { some: { productId: product.id } } },
+      }),
+    ).toBe(0);
+    expect(
+      await prisma.inventoryReservation.count({
+        where: { items: { some: { productId: product.id } } },
+      }),
+    ).toBe(0);
+    expect(
+      await prisma.inventoryMovement.count({
+        where: { productId: product.id },
+      }),
+    ).toBe(0);
+  });
+
   it("rolls back a multi-product checkout when any line is out of stock", async () => {
     const [available, unavailable] = await Promise.all([
       prisma.product.create({
@@ -353,6 +502,58 @@ describe("Order buyer access E2E", () => {
 
   async function login(agent: ReturnType<typeof request.agent>, email: string) {
     await agent.post("/auth/login").send({ email, password }).expect(201);
+  }
+
+  async function holdProductRowLock(productToLock: string) {
+    const blocker = new PrismaClient();
+    await blocker.$connect();
+    let releaseGate!: () => void;
+    let markLocked!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    const locked = new Promise<void>((resolve) => {
+      markLocked = resolve;
+    });
+    const transaction = blocker.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`
+          SELECT id FROM "Product" WHERE id = ${productToLock} FOR UPDATE
+        `;
+        markLocked();
+        await gate;
+      },
+      { timeout: 30_000 },
+    );
+    await locked;
+
+    return async () => {
+      releaseGate();
+      try {
+        await transaction;
+      } finally {
+        await blocker.$disconnect();
+      }
+    };
+  }
+
+  async function waitForBlockedProductMutation() {
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      const [activity] = await prisma.$queryRaw<Array<{ waiting: boolean }>>`
+        SELECT EXISTS (
+          SELECT 1
+          FROM pg_stat_activity
+          WHERE datname = current_database()
+            AND pid <> pg_backend_pid()
+            AND wait_event_type = 'Lock'
+            AND query ILIKE '%Product%'
+        ) AS waiting
+      `;
+      if (activity.waiting) return;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    throw new Error("Checkout did not reach the blocked inventory mutation");
   }
 
   function orderPayload() {

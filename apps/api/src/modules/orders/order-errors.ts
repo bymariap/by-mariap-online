@@ -1,7 +1,10 @@
 import { HttpException, HttpStatus } from "@nestjs/common";
 import type { InventoryShortageLineDTO } from "@bymariap/types";
 
-export type OrderErrorCode = "OUT_OF_STOCK" | "INVENTORY_INCONSISTENT";
+export type OrderErrorCode =
+  | "OUT_OF_STOCK"
+  | "INVENTORY_INCONSISTENT"
+  | "CART_CHANGED";
 
 export interface OrderErrorResponse {
   code: OrderErrorCode;
@@ -39,4 +42,12 @@ export function inventoryInconsistentError(
     },
     HttpStatus.INTERNAL_SERVER_ERROR,
   );
+}
+
+export function cartChangedError(itemId: string): OrderInventoryError {
+  return new OrderInventoryError({
+    code: "CART_CHANGED",
+    message: "Cart changed during checkout",
+    details: { itemId },
+  });
 }

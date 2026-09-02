@@ -196,6 +196,15 @@ describe("OrdersService.createFromCart", () => {
     expect(
       (inventory.reserve as jest.Mock).mock.invocationCallOrder[0],
     ).toBeLessThan(deleteMany.mock.invocationCallOrder[0]);
+    expect(deleteMany).toHaveBeenCalledWith({
+      where: {
+        id: "ci1",
+        cartId: "c1",
+        productId: "p1",
+        quantity: 2,
+        unitPriceSnapshot: 50000,
+      },
+    });
   });
 
   it("stores a hash of the guest token instead of the raw token", async () => {
@@ -274,7 +283,7 @@ describe("OrdersService.createFromCart", () => {
             updatedAt: new Date("2026-08-22T12:00:00.000Z"),
           }),
         },
-        cartItem: { deleteMany: jest.fn().mockResolvedValueOnce({}) },
+        cartItem: { deleteMany: jest.fn().mockResolvedValueOnce({ count: 1 }) },
       }),
     );
 
@@ -288,6 +297,94 @@ describe("OrdersService.createFromCart", () => {
       hashGuestAccessToken("guest-token-1"),
     );
     expect(JSON.stringify(createData)).not.toContain("guest-token-1");
+  });
+
+  it("returns a structured 409 when a snapshotted cart item changed before checkout claimed it", async () => {
+    cart.getForUser.mockResolvedValueOnce({ id: "c1", items: [] } as any);
+    shipping.findById.mockResolvedValueOnce({
+      id: "z1",
+      name: "Z",
+      cities: [],
+      priceCop: 10000,
+      isPickup: false,
+      createdAt: new Date(),
+    } as any);
+    const tx = {
+      $queryRaw: jest.fn().mockResolvedValueOnce([{ acquired: 1 }]),
+      cart: {
+        findFirst: jest.fn().mockResolvedValueOnce({
+          id: "c1",
+          customerId: "u1",
+          guestToken: null,
+          items: [
+            {
+              id: "ci1",
+              productId: "p1",
+              quantity: 1,
+              unitPriceSnapshot: 50000,
+              product: { name: "X" },
+            },
+          ],
+        }),
+      },
+      order: {
+        create: jest.fn().mockResolvedValueOnce({
+          id: "o1",
+          reference: "BMR-CHANGED",
+          status: "pending",
+          customerId: "u1",
+          guestEmail: null,
+          guestPhone: null,
+          subtotal: 50000,
+          shippingCost: 10000,
+          total: 60000,
+          shippingAddress: dto.shippingAddress,
+          shippingMethod: "Z",
+          items: [
+            {
+              id: "oi1",
+              productId: "p1",
+              nameSnapshot: "X",
+              quantity: 1,
+              unitPriceSnapshot: 50000,
+            },
+          ],
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        }),
+      },
+      payment: {
+        create: jest.fn().mockResolvedValueOnce({
+          provider: "wompi",
+          status: "pending",
+          providerTxId: null,
+          amount: 60000,
+          currency: "COP",
+          updatedAt: new Date(),
+        }),
+      },
+      cartItem: { deleteMany: jest.fn().mockResolvedValueOnce({ count: 0 }) },
+    };
+    (inventory.reserve as jest.Mock).mockResolvedValueOnce({
+      id: "reservation-1",
+      status: "active",
+      expiresAt: new Date("2026-09-01T12:30:00.000Z"),
+      items: [],
+    });
+    (prisma.$transaction as any).mockImplementationOnce(async (fn: any) =>
+      fn(tx),
+    );
+
+    await expect(
+      svc.createFromCart({ userId: "u1", guestToken: null }, dto),
+    ).rejects.toMatchObject({
+      status: 409,
+      response: {
+        code: "CART_CHANGED",
+        message: "Cart changed during checkout",
+        details: { itemId: "ci1" },
+      },
+    });
   });
 
   it("rejects when the cart becomes empty before its transaction acquires the lock", async () => {
