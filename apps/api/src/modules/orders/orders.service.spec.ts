@@ -690,6 +690,43 @@ describe("OrdersService buyer access", () => {
     });
   });
 
+  it.each(["released", "returned"])(
+    "returns the latest %s reservation to an authenticated buyer",
+    async (status) => {
+      (prisma.order as any).findUnique
+        .mockResolvedValueOnce({
+          customerId: "u1",
+          guestAccessTokenHash: null,
+        })
+        .mockResolvedValueOnce({
+          ...buyerOrder,
+          reservations: [
+            {
+              status,
+              expiresAt: new Date("2026-09-01T12:30:00.000Z"),
+            },
+          ],
+        });
+
+      const out = await svc.findByReference("BMR-1", { userId: "u1" });
+
+      expect(out.reservation).toEqual({
+        status,
+        expiresAt: "2026-09-01T12:30:00.000Z",
+      });
+      expect(prisma.order.findUnique).toHaveBeenNthCalledWith(2, {
+        where: { reference: "BMR-1" },
+        include: expect.objectContaining({
+          reservations: {
+            orderBy: { createdAt: "desc" },
+            take: 1,
+            select: { status: true, expiresAt: true },
+          },
+        }),
+      });
+    },
+  );
+
   it("hides an order by reference from another user", async () => {
     (prisma.order as any).findUnique.mockResolvedValueOnce({
       customerId: "u1",
