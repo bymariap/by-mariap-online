@@ -564,6 +564,38 @@ describe("OrdersService.findAdminById", () => {
     expect(out.refund).not.toHaveProperty("rawPayload");
   });
 
+  it.each(["released", "returned"])(
+    "returns the latest %s reservation instead of filtering away its history",
+    async (status) => {
+      (prisma.order as any).findUnique.mockResolvedValueOnce({
+        ...adminOrder,
+        reservations: [
+          {
+            status,
+            expiresAt: new Date("2026-09-01T12:30:00.000Z"),
+          },
+        ],
+      });
+
+      const out = await svc.findAdminById("o1");
+
+      expect(out.reservation).toEqual({
+        status,
+        expiresAt: "2026-09-01T12:30:00.000Z",
+      });
+      expect(prisma.order.findUnique).toHaveBeenCalledWith({
+        where: { id: "o1" },
+        select: expect.objectContaining({
+          reservations: {
+            orderBy: { createdAt: "desc" },
+            take: 1,
+            select: { status: true, expiresAt: true },
+          },
+        }),
+      });
+    },
+  );
+
   it("builds guest identity from the shipping name and returns 404 when absent", async () => {
     (prisma.order as any).findUnique.mockResolvedValueOnce({
       ...adminOrder,

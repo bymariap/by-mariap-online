@@ -243,7 +243,6 @@ export class OrdersService {
           },
         },
         reservations: {
-          where: { status: { in: ["active", "consumed"] } },
           orderBy: { createdAt: "desc" },
           take: 1,
           select: { status: true, expiresAt: true },
@@ -477,7 +476,6 @@ export class OrdersService {
       },
     },
     reservations: {
-      where: { status: { in: ["active", "consumed"] } },
       orderBy: { createdAt: "desc" },
       take: 1,
       select: { status: true, expiresAt: true },

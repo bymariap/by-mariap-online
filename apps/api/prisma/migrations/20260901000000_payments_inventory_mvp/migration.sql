@@ -1,21 +1,5 @@
--- Expand the order lifecycle without rewriting historical orders.
-ALTER TYPE "OrderStatus" ADD VALUE IF NOT EXISTS 'expired';
-ALTER TYPE "OrderStatus" ADD VALUE IF NOT EXISTS 'payment_review';
-
 -- Payment.status previously used a free-form text column. Refuse unknown historical
--- values instead of silently coercing them into an enum member.
-CREATE TYPE "PaymentStatus" AS ENUM (
-    'pending',
-    'approved',
-    'declined',
-    'voided',
-    'error',
-    'expired',
-    'cancelled',
-    'refund_pending',
-    'refunded'
-);
-
+-- values before any DDL runs, so an invalid history leaves the database unchanged.
 DO $$
 BEGIN
     IF EXISTS (
@@ -36,6 +20,22 @@ BEGIN
         RAISE EXCEPTION 'Payment.status contains values outside the known PaymentStatus set';
     END IF;
 END $$;
+
+-- Expand the order lifecycle without rewriting historical orders.
+ALTER TYPE "OrderStatus" ADD VALUE IF NOT EXISTS 'expired';
+ALTER TYPE "OrderStatus" ADD VALUE IF NOT EXISTS 'payment_review';
+
+CREATE TYPE "PaymentStatus" AS ENUM (
+    'pending',
+    'approved',
+    'declined',
+    'voided',
+    'error',
+    'expired',
+    'cancelled',
+    'refund_pending',
+    'refunded'
+);
 
 ALTER TABLE "Payment"
     ALTER COLUMN "status" TYPE "PaymentStatus"
