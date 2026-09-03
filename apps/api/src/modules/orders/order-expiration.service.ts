@@ -38,12 +38,38 @@ export class OrderExpirationService {
         claimed: claimed.length, expired: 0, released: 0, skipped: 0,
       };
 
+      type RecheckedReservation = Prisma.InventoryReservationGetPayload<{
+        include: { items: true; order: { include: { payment: true } } };
+      }>;
+      const rechecked: Array<{
+        candidate: { id: string; orderId: string };
+        reservation: RecheckedReservation | null;
+      }> = [];
       for (const candidate of claimed) {
         await this.orderLock.lock(tx, candidate.orderId);
         const reservation = await tx.inventoryReservation.findUnique({
           where: { id: candidate.id },
-          include: { order: { include: { payment: true } } },
+          include: { items: true, order: { include: { payment: true } } },
         });
+        rechecked.push({ candidate, reservation });
+      }
+
+      // Every batch locks the complete product union before the first release.
+      // PostgreSQL's ORDER BY gives all concurrent batches one global row-lock
+      // order, independent of their interleaved reservation expiry order.
+      const productIds = [...new Set(rechecked.flatMap(({ reservation }) =>
+        reservation?.items.map(({ productId }) => productId) ?? [],
+      ))];
+      if (productIds.length > 0) {
+        await tx.$queryRaw<Array<{ id: string }>>`
+          SELECT id FROM "Product"
+          WHERE id IN (${Prisma.join(productIds)})
+          ORDER BY id
+          FOR UPDATE
+        `;
+      }
+
+      for (const { candidate, reservation } of rechecked) {
         const paymentStatus = reservation?.order.payment?.status;
         if (
           !reservation || reservation.status !== "active" ||

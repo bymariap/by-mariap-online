@@ -1,4 +1,5 @@
 import { randomUUID } from "crypto";
+import { Product } from "@prisma/client";
 import { PrismaService } from "../src/prisma/prisma.service";
 import { OrderExpirationService } from "../src/modules/orders/order-expiration.service";
 import { OrderInventoryService } from "../src/modules/orders/order-inventory.service";
@@ -45,9 +46,9 @@ describe("Order expiration PostgreSQL", () => {
     await stopDb?.();
   });
 
-  async function fixture(expiresAt = now) {
+  async function fixture(expiresAt = now, existingProduct?: Product) {
     const reference = `expiration-${randomUUID()}`;
-    const product = await prisma.product.create({ data: {
+    const product = existingProduct ?? await prisma.product.create({ data: {
       name: reference, slug: reference, description: "Expiration test",
       priceCop: 10000, stockQuantity: 1, status: "published",
     } });
@@ -153,6 +154,102 @@ describe("Order expiration PostgreSQL", () => {
     expect(await prisma.inventoryMovement.count({ where: { orderId: order.id, type: "release" } })).toBe(1);
     expect(await prisma.orderEvent.count({ where: { orderId: order.id, type: "reservation_timeout" } })).toBe(1);
     expect(await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } })).toMatchObject({ status: "expired" });
+  });
+
+  it("finishes interleaved batches with crossed products without a database deadlock", async () => {
+    const products = await Promise.all(["x", "y"].map((label) => {
+      const id = `crossed-${label}-${randomUUID()}`;
+      return prisma.product.create({ data: {
+        id, name: id, slug: id, description: "Crossed batch lock order",
+        priceCop: 10000, stockQuantity: 2, status: "published",
+      } });
+    }));
+    // Expiry order O1(X), O2(Y), O3(Y), O4(X). A claims O1/O3 and B O2/O4.
+    const orders: Array<Awaited<ReturnType<typeof fixture>>> = [];
+    for (const [offset, product] of [[4, products[0]], [3, products[1]], [2, products[1]], [1, products[0]]] as const) {
+      orders.push(await fixture(new Date(now.getTime() - offset), product));
+    }
+
+    let releaseHeldOrders!: () => void;
+    let heldOrdersReady!: () => void;
+    const heldOrdersGate = new Promise<void>((resolve) => { releaseHeldOrders = resolve; });
+    const heldOrdersAcquired = new Promise<void>((resolve) => { heldOrdersReady = resolve; });
+    const heldOrders = prisma.$transaction(async (tx) => {
+      await lock.lock(tx, orders[1].order.id);
+      await lock.lock(tx, orders[3].order.id);
+      heldOrdersReady();
+      await heldOrdersGate;
+    }, { timeout: 15_000 });
+    await Promise.race([heldOrdersAcquired, heldOrders]);
+
+    let resumeFirst!: () => void;
+    let firstReleaseReady!: () => void;
+    let firstPid: number | undefined;
+    let secondPid: number | undefined;
+    const firstReleaseGate = new Promise<void>((resolve) => { resumeFirst = resolve; });
+    const firstReleased = new Promise<void>((resolve) => { firstReleaseReady = resolve; });
+    const realRelease = inventory.releaseActive.bind(inventory);
+    jest.spyOn(inventory, "releaseActive").mockImplementationOnce(async (tx, ...args) => {
+      const [backend] = await tx.$queryRaw<Array<{ pid: number }>>`SELECT pg_backend_pid() AS pid`;
+      firstPid = backend.pid;
+      const result = await realRelease(tx, ...args);
+      firstReleaseReady();
+      await firstReleaseGate;
+      return result;
+    });
+    const secondLock = new OrderLockService();
+    const realSecondLock = secondLock.lock.bind(secondLock);
+    jest.spyOn(secondLock, "lock").mockImplementationOnce(async (tx, orderId) => {
+      await realSecondLock(tx, orderId);
+      const [backend] = await tx.$queryRaw<Array<{ pid: number }>>`SELECT pg_backend_pid() AS pid`;
+      secondPid = backend.pid;
+    });
+    const secondExecutor = new OrderExpirationService(prisma, new OrderInventoryService(), secondLock);
+    const settle = <T>(work: Promise<T>) => work.then(
+      (value) => ({ status: "fulfilled" as const, value }),
+      (reason: unknown) => ({ status: "rejected" as const, reason }),
+    );
+    const first = settle(expiration.expireBatch(now));
+    let second: ReturnType<typeof settle<Awaited<ReturnType<typeof expiration.expireBatch>>>> | undefined;
+    try {
+      await Promise.race([firstReleased, first.then(() => { throw new Error("First batch ended before its initial release"); })]);
+      releaseHeldOrders();
+      await heldOrders;
+      second = settle(secondExecutor.expireBatch(now));
+      // Wait for a REAL database wait. Without the fix B holds Y and waits X;
+      // with the fix B waits for X before it can lock or release Y.
+      const deadline = Date.now() + 3000;
+      let secondBlocked = false;
+      do {
+        if (firstPid !== undefined && secondPid !== undefined) {
+          const [state] = await prisma.$queryRaw<Array<{ blocked: boolean }>>`
+            SELECT ${firstPid}::int = ANY(pg_blocking_pids(${secondPid}::int)) AS blocked
+          `;
+          if (state.blocked) { secondBlocked = true; break; }
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      } while (Date.now() < deadline);
+      expect(secondBlocked).toBe(true);
+    } finally {
+      releaseHeldOrders();
+      resumeFirst();
+      await heldOrders;
+      await first;
+      await second;
+    }
+    const expected = { status: "fulfilled", value: { claimed: 2, expired: 2, released: 2, skipped: 0 } };
+    expect(await first).toEqual(expected);
+    expect(await second).toEqual(expected);
+    expect(await prisma.product.findMany({ where: { id: { in: products.map((product) => product.id) } }, orderBy: { id: "asc" }, select: { stockQuantity: true } }))
+      .toEqual([{ stockQuantity: 2 }, { stockQuantity: 2 }]);
+    for (const { order, reservation } of orders) {
+      expect(await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).toMatchObject({ status: "expired" });
+      expect(await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } })).toMatchObject({ status: "expired" });
+      expect(await prisma.inventoryReservation.findUniqueOrThrow({ where: { id: reservation.id } })).toMatchObject({ status: "released" });
+      expect(await prisma.inventoryMovement.count({ where: { reservationId: reservation.id, type: "release" } })).toBe(1);
+      expect(await prisma.orderEvent.count({ where: { orderId: order.id, type: "reservation_timeout" } })).toBe(1);
+    }
+    expect(await expiration.expireBatch(now)).toEqual(zero);
   });
 
   it("scheduler wins an overlapping APPROVED webhook, which then reacquires released inventory", async () => {

@@ -15,6 +15,7 @@ describe("OrderExpirationService", () => {
   const reservation = {
     id: "r1", orderId: "o1", status: "active", expiresAt: now,
     createdAt: now, updatedAt: now,
+    items: [{ id: "ri1", reservationId: "r1", orderItemId: "oi1", productId: "product-1", quantity: 1 }],
     order: {
       id: "o1", status: "pending",
       payment: { id: "p1", orderId: "o1", status: "pending" },
@@ -33,6 +34,8 @@ describe("OrderExpirationService", () => {
     expect(await service.expireBatch(now)).toEqual({ claimed: 1, expired: 1, released: 1, skipped: 0 });
     expect(orderLock.lock).toHaveBeenCalledWith(tx, "o1");
     expect(orderLock.lock.mock.invocationCallOrder[0]).toBeLessThan(tx.inventoryReservation.findUnique.mock.invocationCallOrder[0]);
+    expect(tx.$queryRaw).toHaveBeenCalledTimes(2);
+    expect(tx.$queryRaw.mock.invocationCallOrder[1]).toBeLessThan(inventory.releaseActive.mock.invocationCallOrder[0]);
     expect(tx.order.update).toHaveBeenCalledWith({ where: { id: "o1" }, data: { status: "expired" } });
     expect(tx.payment.updateMany).toHaveBeenCalledWith({ where: { orderId: "o1" }, data: { status: "expired" } });
     expect(inventory.releaseActive).toHaveBeenCalledTimes(1);
