@@ -5,6 +5,9 @@ import bcrypt from "bcrypt";
 import cookieParser from "cookie-parser";
 import request from "supertest";
 import { AppModule } from "../src/app.module";
+import { OrderInventoryService } from "../src/modules/orders/order-inventory.service";
+import { OrderLockService } from "../src/modules/orders/order-lock.service";
+import { OrdersService } from "../src/modules/orders/orders.service";
 import { computeEventSignature } from "../src/modules/payments/wompi.crypto";
 import {
   WompiClient,
@@ -20,6 +23,8 @@ describe("Order admin authorization and state ownership E2E", () => {
   let writerEmail: string;
   let wildcardEmail: string;
   let unprivilegedEmail: string;
+  const cancellerEmail = "canceller@example.test";
+  const generalWriterEmail = "general-writer@example.test";
   const providerTransactions = new Map<string, WompiTransaction>();
   const password = "test-password-123";
   let orderSequence = 0;
@@ -30,6 +35,12 @@ describe("Order admin authorization and state ownership E2E", () => {
     process.env.JWT_ACCESS_SECRET = "orders-admin-access";
     process.env.JWT_REFRESH_SECRET = "orders-admin-refresh";
     process.env.WOMPI_EVENT_SECRET = "orders-admin-event-secret";
+    process.env.ORDER_RESERVATION_TTL_MINUTES = "30";
+    process.env.R2_ENDPOINT = "http://127.0.0.1:9000";
+    process.env.R2_ACCESS_KEY_ID = "test-access-key";
+    process.env.R2_SECRET_ACCESS_KEY = "test-secret-key";
+    process.env.R2_BUCKET = "test-bucket";
+    process.env.R2_PUBLIC_BASE_URL = "http://127.0.0.1:9000/test-bucket";
     process.env.COOKIE_DOMAIN = "";
 
     const mod = await Test.createTestingModule({ imports: [AppModule] }).compile();
@@ -51,6 +62,8 @@ describe("Order admin authorization and state ownership E2E", () => {
       createRole("orders-writer", ["orders:write:status"]),
       createRole("orders-wildcard", ["*"]),
       createRole("orders-none", []),
+      createRole("orders-canceller", ["orders:write:cancel"]),
+      createRole("orders-general-writer", ["orders:write"]),
     ]);
     [readerEmail, writerEmail, wildcardEmail, unprivilegedEmail] = [
       "reader@example.test",
@@ -65,6 +78,8 @@ describe("Order admin authorization and state ownership E2E", () => {
         { email: writerEmail, fullName: "Writer", passwordHash, roleId: roles[1].id },
         { email: wildcardEmail, fullName: "Wildcard", passwordHash, roleId: roles[2].id },
         { email: unprivilegedEmail, fullName: "Unprivileged", passwordHash, roleId: roles[3].id },
+        { email: cancellerEmail, fullName: "Canceller", passwordHash, roleId: roles[4].id },
+        { email: generalWriterEmail, fullName: "General Writer", passwordHash, roleId: roles[5].id },
       ],
     });
   }, 180_000);
@@ -132,6 +147,162 @@ describe("Order admin authorization and state ownership E2E", () => {
     expect((await prisma.order.findUniqueOrThrow({ where: { id: cancelled.id } })).status).toBe("cancelled");
   });
 
+  it("requires authentication and cancellation permission, not read or status permission", async () => {
+    const order = await createOrder("pending");
+    const path = `/admin/orders/${order.id}/cancel`;
+    const body = { reasonCode: "customer_request" };
+    await request(app.getHttpServer()).post(path).send(body).expect(401);
+    for (const email of [readerEmail, writerEmail, unprivilegedEmail]) {
+      const agent = request.agent(app.getHttpServer());
+      await login(agent, email);
+      await agent.post(path).send(body).expect(403);
+    }
+    expect(await prisma.order.findUniqueOrThrow({ where: { id: order.id } }))
+      .toMatchObject({ status: "pending" });
+  });
+
+  it.each([cancellerEmail, generalWriterEmail, "wildcard@example.test"])(
+    "allows cancellation by %s and takes the audit actor from authentication",
+    async (email) => {
+      const agent = request.agent(app.getHttpServer());
+      await login(agent, email);
+      const actor = await prisma.user.findUniqueOrThrow({ where: { email } });
+      const order = await createOrder("pending");
+      const result = await agent.post(`/admin/orders/${order.id}/cancel`).send({
+        reasonCode: "other", note: "  Requested by phone  ",
+        actorId: "not-the-authenticated-actor", cancellationSource: "system",
+      }).expect(201);
+
+      expect(result.body).toMatchObject({ status: "cancelled", payment: { status: "cancelled" } });
+      expect(await prisma.order.findUniqueOrThrow({ where: { id: order.id } }))
+        .toMatchObject({
+          status: "cancelled", cancellationSource: "admin", cancellationReason: "other",
+          cancelledById: actor.id, cancelledAt: expect.any(Date),
+        });
+      expect(await prisma.orderEvent.findFirstOrThrow({
+        where: { orderId: order.id, type: "order.cancelled" },
+      })).toMatchObject({
+        actorId: actor.id, previousStatus: "pending", nextStatus: "cancelled",
+        metadata: { source: "admin", reasonCode: "other", note: "Requested by phone" },
+      });
+    },
+  );
+
+  it("rejects missing/internal reasons and blank other notes at the HTTP boundary", async () => {
+    const agent = request.agent(app.getHttpServer());
+    await login(agent, cancellerEmail);
+    const order = await createOrder("pending");
+    for (const input of [{}, { reasonCode: "reservation_timeout" }, { reasonCode: "other" }, { reasonCode: "other", note: "  " }]) {
+      await agent.post(`/admin/orders/${order.id}/cancel`).send(input).expect(400);
+    }
+    expect(await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).toMatchObject({ status: "pending" });
+  });
+
+  it.each([
+    ["pending", "cancelled", "released"],
+    ["paid", "refund_pending", "returned"],
+    ["preparing", "refund_pending", "returned"],
+    ["payment_review", "refund_pending", null],
+  ] as const)("cancels %s with the exact payment/inventory result and no duplicate retry effects", async (status, paymentStatus, reservationStatus) => {
+    const agent = request.agent(app.getHttpServer());
+    await login(agent, cancellerEmail);
+    const order = await createOrder(status);
+    const path = `/admin/orders/${order.id}/cancel`;
+    await agent.post(path).send({ reasonCode: "customer_request" }).expect(201);
+    expect(await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } })).toMatchObject({ status: paymentStatus });
+    expect(await prisma.product.findUniqueOrThrow({ where: { id: order.items[0].productId } })).toMatchObject({ stockQuantity: 3 });
+    const reservations = await prisma.inventoryReservation.findMany({ where: { orderId: order.id } });
+    if (reservationStatus) expect(reservations).toEqual([expect.objectContaining({ status: reservationStatus, expiresAt: null })]);
+    else expect(reservations).toEqual([]);
+    const movements = await prisma.inventoryMovement.findMany({ where: { orderId: order.id } });
+    expect(movements.filter((movement) => movement.delta > 0)).toHaveLength(status === "payment_review" ? 0 : 1);
+    const events = await prisma.orderEvent.findMany({ where: { orderId: order.id } });
+    expect(events.filter((event) => event.type === "order.cancelled")).toHaveLength(1);
+    const retry = await agent.post(path).send({ reasonCode: "customer_request" }).expect(409);
+    expect(retry.body.code).toBe("CANCELLATION_NOT_ALLOWED");
+    expect(await prisma.inventoryMovement.findMany({ where: { orderId: order.id } })).toEqual(movements);
+    expect(await prisma.orderEvent.findMany({ where: { orderId: order.id } })).toEqual(events);
+    expect(await prisma.product.findUniqueOrThrow({ where: { id: order.items[0].productId } })).toMatchObject({ stockQuantity: 3 });
+  });
+
+  it.each(["shipped", "delivered", "expired", "cancelled"] as const)(
+    "returns CANCELLATION_NOT_ALLOWED for %s without changing persisted state",
+    async (status) => {
+      const agent = request.agent(app.getHttpServer());
+      await login(agent, cancellerEmail);
+      const order = await createOrder(status);
+      const response = await agent.post(`/admin/orders/${order.id}/cancel`)
+        .send({ reasonCode: "fraud_risk" }).expect(409);
+      expect(response.body.code).toBe("CANCELLATION_NOT_ALLOWED");
+      expect(await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).toMatchObject({ status, cancelledById: null });
+      expect(await prisma.orderEvent.count({ where: { orderId: order.id, type: "order.cancelled" } })).toBe(0);
+    },
+  );
+
+  it.each(["admin", "webhook"] as const)(
+    "%s acquires the PostgreSQL lock first, but overlapping approval and cancellation converge to cancelled/refund_pending",
+    async (firstActor) => {
+      const agent = request.agent(app.getHttpServer());
+      await login(agent, cancellerEmail);
+      const order = await createOrder("pending");
+      const cancel = () => agent.post(`/admin/orders/${order.id}/cancel`)
+        .send({ reasonCode: "customer_request" }).expect(201).then(() => undefined);
+      const approve = () => sendWompiEvent(order.reference, "APPROVED");
+      const barrier = pauseNextOrderLock();
+      const first = firstActor === "admin" ? cancel() : approve();
+      let second: Promise<void> | undefined;
+      try {
+        await barrier.reached(first);
+        second = firstActor === "admin" ? approve() : cancel();
+        await waitForOrderLockWaiter(order.id);
+      } finally {
+        barrier.resume();
+        try { await Promise.all([first, second]); }
+        finally { barrier.restore(); }
+      }
+
+      expect(await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).toMatchObject({ status: "cancelled", cancellationSource: "admin" });
+      expect(await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } })).toMatchObject({ status: "refund_pending" });
+      expect(await prisma.product.findUniqueOrThrow({ where: { id: order.items[0].productId } })).toMatchObject({ stockQuantity: 3 });
+      expect(await prisma.inventoryReservation.findFirstOrThrow({ where: { orderId: order.id } }))
+        .toMatchObject({ status: firstActor === "admin" ? "released" : "returned" });
+      const movements = await prisma.inventoryMovement.findMany({ where: { orderId: order.id } });
+      expect(movements.filter((movement) => movement.delta > 0)).toEqual([
+        expect.objectContaining({ type: firstActor === "admin" ? "release" : "return", delta: 2 }),
+      ]);
+      expect(movements.reduce((sum, movement) => sum + movement.delta, 0)).toBe(0);
+      expect(new Set(movements.map((movement) => movement.idempotencyKey)).size).toBe(movements.length);
+      expect(await prisma.orderEvent.count({ where: { orderId: order.id, type: "order.cancelled" } })).toBe(1);
+      await sendWompiEvent(order.reference, "APPROVED");
+      await agent.post(`/admin/orders/${order.id}/cancel`).send({ reasonCode: "customer_request" }).expect(409);
+      expect(await prisma.inventoryMovement.findMany({ where: { orderId: order.id } })).toEqual(movements);
+    },
+  );
+
+  it("rolls back cancellation when fulfillment ships the order after the locked reread", async () => {
+    const order = await createOrder("preparing");
+    const actor = await prisma.user.findUniqueOrThrow({ where: { email: cancellerEmail } });
+    const orders = app.get(OrdersService);
+    const inventory = app.get(OrderInventoryService);
+    const original = inventory.returnConsumed.bind(inventory);
+    const race = jest.spyOn(inventory, "returnConsumed").mockImplementationOnce(async (...args) => {
+      const result = await original(...args);
+      // Fulfillment uses a different transaction and its existing optimistic CAS.
+      await orders.updateStatus(order.id, "shipped");
+      return result;
+    });
+    try {
+      await expect(orders.cancelAdmin(order.id, { reasonCode: "stock_issue" }, actor.id))
+        .rejects.toMatchObject({ status: 409, response: expect.objectContaining({ code: "CANCELLATION_NOT_ALLOWED" }) });
+    } finally { race.mockRestore(); }
+    expect(await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).toMatchObject({ status: "shipped", cancellationSource: null });
+    expect(await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } })).toMatchObject({ status: "approved" });
+    expect(await prisma.product.findUniqueOrThrow({ where: { id: order.items[0].productId } })).toMatchObject({ stockQuantity: 1 });
+    expect(await prisma.inventoryReservation.findFirstOrThrow({ where: { orderId: order.id } })).toMatchObject({ status: "consumed" });
+    expect(await prisma.inventoryMovement.count({ where: { orderId: order.id, type: "return" } })).toBe(0);
+    expect(await prisma.orderEvent.count({ where: { orderId: order.id, type: { in: ["order.cancelled", "inventory.returned"] } } })).toBe(0);
+  });
+
   async function createRole(name: string, permissionKeys: string[]) {
     return prisma.role.create({
       data: {
@@ -148,28 +319,84 @@ describe("Order admin authorization and state ownership E2E", () => {
   async function createOrder(status: OrderStatus, rawPayload?: Record<string, string>) {
     orderSequence += 1;
     const reference = `ADMIN-E2E-${orderSequence}`;
-    return prisma.order.create({
-      data: {
-        reference,
-        status,
-        subtotal: 10000,
-        shippingCost: 0,
-        total: 10000,
-        shippingAddress: { fullName: "Guest Admin Test", city: "Medellín" },
-        shippingMethod: "Pickup",
-        guestEmail: "guest-admin@example.test",
-        guestPhone: "3001234567",
-        payment: {
-          create: {
-            provider: "wompi",
-            status: "pending",
-            amount: 10000,
-            currency: "COP",
-            rawPayload,
+    const product = await prisma.product.create({ data: {
+      name: reference, slug: reference.toLowerCase(), description: "Admin cancellation fixture",
+      priceCop: 5000, stockQuantity: 3, status: "published",
+    } });
+    return prisma.$transaction(async (tx) => {
+      const order = await tx.order.create({
+        data: {
+          reference,
+          status,
+          subtotal: 10000,
+          shippingCost: 0,
+          total: 10000,
+          shippingAddress: { fullName: "Guest Admin Test", city: "Medellín" },
+          shippingMethod: "Pickup",
+          guestEmail: "guest-admin@example.test",
+          guestPhone: "3001234567",
+          items: { create: { productId: product.id, nameSnapshot: product.name, quantity: 2, unitPriceSnapshot: 5000 } },
+          payment: {
+            create: {
+              provider: "wompi",
+              status: status === "pending" ? "pending" : status === "expired" || status === "cancelled" ? status : "approved",
+              amount: 10000,
+              currency: "COP",
+              rawPayload,
+            },
           },
         },
-      },
+        include: { items: true },
+      });
+      const inventory = app.get(OrderInventoryService);
+      if (status !== "payment_review") {
+        await inventory.reserve(tx, order.id, order.items.map((item) => ({
+          orderItemId: item.id, productId: item.productId, quantity: item.quantity,
+        })), new Date(Date.now() + 30 * 60 * 1000));
+        if (status === "expired" || status === "cancelled") {
+          await inventory.releaseActive(tx, order.id, "Fixture ended", `fixture:${order.id}`);
+        } else if (status !== "pending") {
+          await inventory.consumeActive(tx, order.id, `fixture:${order.id}`);
+        }
+      }
+      return order;
     });
+  }
+
+  function pauseNextOrderLock() {
+    let signal!: () => void;
+    let resume!: () => void;
+    const acquired = new Promise<void>((resolve) => { signal = resolve; });
+    const resumed = new Promise<void>((resolve) => { resume = resolve; });
+    const lock = app.get(OrderLockService);
+    const original = lock.lock.bind(lock);
+    const spy = jest.spyOn(lock, "lock").mockImplementationOnce(async (tx, orderId) => {
+      await original(tx, orderId);
+      signal();
+      await resumed;
+    });
+    return {
+      resume,
+      restore: () => spy.mockRestore(),
+      async reached(work: Promise<unknown>) {
+        await Promise.race([acquired, work.then(() => { throw new Error("Request completed before acquiring the shared order lock"); })]);
+      },
+    };
+  }
+
+  async function waitForOrderLockWaiter(orderId: string) {
+    const deadline = Date.now() + 3000;
+    do {
+      const [row] = await prisma.$queryRaw<Array<{ waiting: number }>>`
+        SELECT count(*)::int AS waiting FROM pg_locks
+        WHERE locktype = 'advisory' AND NOT granted
+          AND classid = hashtext('order')::oid AND objid = hashtext(${orderId})::oid
+          AND objsubid = 2
+      `;
+      if (row.waiting === 1) return;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    } while (Date.now() < deadline);
+    throw new Error("Expected the overlapping request waiting on the shared PostgreSQL order lock");
   }
 
   async function sendWompiEvent(reference: string, status: "APPROVED" | "DECLINED") {

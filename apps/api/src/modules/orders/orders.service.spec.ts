@@ -9,6 +9,7 @@ import { CartService } from "../cart/cart.service";
 import { ShippingService } from "../shipping/shipping.service";
 import { OrdersService } from "./orders.service";
 import { OrderInventoryService } from "./order-inventory.service";
+import { OrderLockService } from "./order-lock.service";
 import { outOfStockError } from "./order-errors";
 import { hashGuestAccessToken } from "./order-access";
 import { ListOrdersQueryDto } from "./dto/list-orders-query.dto";
@@ -19,7 +20,8 @@ const prisma = mockDeep<PrismaService>();
 const cart = mockDeep<CartService>();
 const shipping = mockDeep<ShippingService>();
 const inventory = mockDeep<OrderInventoryService>();
-const svc = new OrdersService(prisma, cart, shipping, inventory);
+const orderLock = mockDeep<OrderLockService>();
+const svc = new OrdersService(prisma, cart, shipping, inventory, orderLock);
 
 const dto = {
   shippingZoneId: "z1",
@@ -1254,5 +1256,167 @@ describe("OrdersService.updateStatus", () => {
     await expect(svc.updateStatus("o1", "preparing")).rejects.toBeInstanceOf(
       ConflictException,
     );
+  });
+});
+
+describe("OrdersService.cancelAdmin", () => {
+  beforeEach(() => {
+    mockReset(prisma);
+    mockReset(inventory);
+    mockReset(orderLock);
+  });
+
+  function transactionWith(status: string, paymentStatus: string) {
+    const tx = {
+      order: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: "o1",
+          status,
+          payment: { status: paymentStatus },
+        }),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      payment: { update: jest.fn().mockResolvedValue({}) },
+      orderEvent: { createMany: jest.fn().mockResolvedValue({ count: 1 }) },
+    };
+    (prisma.$transaction as any).mockImplementationOnce(async (work: any) => work(tx));
+    (prisma.order as any).findUnique.mockResolvedValueOnce({
+      ...adminOrder,
+      status: "cancelled",
+      cancellationSource: "admin",
+      cancellationReason: "customer_request",
+      cancelledAt: new Date("2026-09-01T12:00:00.000Z"),
+    });
+    return tx;
+  }
+
+  it("locks and rereads a pending order before cancelling payment and releasing active stock", async () => {
+    const tx = transactionWith("pending", "pending");
+
+    await svc.cancelAdmin(
+      "o1",
+      { reasonCode: "customer_request" },
+      "admin-1",
+    );
+
+    expect(orderLock.lock).toHaveBeenCalledWith(tx, "o1");
+    expect(tx.order.findUnique).toHaveBeenCalledWith({
+      where: { id: "o1" },
+      select: {
+        id: true,
+        status: true,
+        payment: { select: { status: true } },
+      },
+    });
+    expect(inventory.releaseActive).toHaveBeenCalledWith(
+      tx,
+      "o1",
+      "Administrative cancellation: customer_request",
+      "admin-cancel:o1",
+    );
+    expect(inventory.returnConsumed).not.toHaveBeenCalled();
+    expect(tx.payment.update).toHaveBeenCalledWith({
+      where: { orderId: "o1" },
+      data: { status: "cancelled" },
+    });
+  });
+
+  it.each(["paid", "preparing"])(
+    "returns consumed stock and requests a refund for a %s order",
+    async (status) => {
+      const tx = transactionWith(status, "approved");
+
+      await svc.cancelAdmin(
+        "o1",
+        { reasonCode: "stock_issue", note: "  Damaged lot  " },
+        "admin-1",
+      );
+
+      expect(inventory.returnConsumed).toHaveBeenCalledWith(
+        tx,
+        "o1",
+        "Administrative cancellation: stock_issue",
+        "admin-1",
+        "admin-cancel:o1",
+      );
+      expect(inventory.releaseActive).not.toHaveBeenCalled();
+      expect(tx.payment.update).toHaveBeenCalledWith({
+        where: { orderId: "o1" },
+        data: { status: "refund_pending" },
+      });
+      expect(tx.order.updateMany).toHaveBeenCalledWith({
+        where: { id: "o1", status },
+        data: {
+          status: "cancelled",
+          cancellationSource: "admin",
+          cancellationReason: "stock_issue",
+          cancelledById: "admin-1",
+          cancelledAt: expect.any(Date),
+        },
+      });
+      expect(tx.orderEvent.createMany).toHaveBeenCalledWith({
+        data: [
+          {
+            orderId: "o1",
+            idempotencyKey: "admin-cancel:o1:event:order.cancelled",
+            type: "order.cancelled",
+            previousStatus: status,
+            nextStatus: "cancelled",
+            actorId: "admin-1",
+            metadata: {
+              source: "admin",
+              reasonCode: "stock_issue",
+              note: "Damaged lot",
+            },
+          },
+        ],
+        skipDuplicates: true,
+      });
+    },
+  );
+
+  it("marks payment_review for refund without moving inventory", async () => {
+    const tx = transactionWith("payment_review", "approved");
+
+    await svc.cancelAdmin(
+      "o1",
+      { reasonCode: "payment_issue" },
+      "admin-1",
+    );
+
+    expect(inventory.releaseActive).not.toHaveBeenCalled();
+    expect(inventory.returnConsumed).not.toHaveBeenCalled();
+    expect(tx.payment.update).toHaveBeenCalledWith({
+      where: { orderId: "o1" },
+      data: { status: "refund_pending" },
+    });
+  });
+
+  it.each(["shipped", "delivered", "expired", "cancelled"])(
+    "rejects cancellation of %s without inventory or audit side effects",
+    async (status) => {
+      const tx = transactionWith(status, "pending");
+
+      await expect(
+        svc.cancelAdmin("o1", { reasonCode: "fraud_risk" }, "admin-1"),
+      ).rejects.toMatchObject({
+        status: 409,
+        response: expect.objectContaining({ code: "CANCELLATION_NOT_ALLOWED" }),
+      });
+      expect(inventory.releaseActive).not.toHaveBeenCalled();
+      expect(inventory.returnConsumed).not.toHaveBeenCalled();
+      expect(tx.order.updateMany).not.toHaveBeenCalled();
+      expect(tx.orderEvent.createMany).not.toHaveBeenCalled();
+    },
+  );
+
+  it("returns 404 after locking when the order does not exist", async () => {
+    const tx = transactionWith("pending", "pending");
+    tx.order.findUnique.mockResolvedValueOnce(null as any);
+
+    await expect(
+      svc.cancelAdmin("missing", { reasonCode: "duplicate_order" }, "admin-1"),
+    ).rejects.toBeInstanceOf(NotFoundException);
+    expect(orderLock.lock).toHaveBeenCalledWith(tx, "missing");
   });
 });

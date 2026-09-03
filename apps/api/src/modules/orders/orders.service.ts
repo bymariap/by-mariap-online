@@ -21,6 +21,8 @@ import { ListOrdersQueryDto } from "./dto/list-orders-query.dto";
 import { OrderInventoryService } from "./order-inventory.service";
 import { readReservationTtlMinutes } from "./reservation-config";
 import { cartChangedError } from "./order-errors";
+import { OrderLockService } from "./order-lock.service";
+import { CancelOrderDto } from "./dto/cancel-order.dto";
 
 export interface OrderBuyer {
   userId?: string;
@@ -34,6 +36,7 @@ export class OrdersService {
     private cart: CartService,
     private shipping: ShippingService,
     private inventory: OrderInventoryService,
+    private orderLock: OrderLockService,
   ) {}
 
   private readonly reservationTtlMinutes = readReservationTtlMinutes();
@@ -347,6 +350,84 @@ export class OrdersService {
     return this.findAdminById(id);
   }
 
+  async cancelAdmin(
+    id: string,
+    dto: CancelOrderDto,
+    actorId: string,
+  ): Promise<OrderAdminDTO> {
+    await this.prisma.$transaction(async (tx) => {
+      await this.orderLock.lock(tx, id);
+      const order = await tx.order.findUnique({
+        where: { id },
+        select: {
+          id: true,
+          status: true,
+          payment: { select: { status: true } },
+        },
+      });
+      if (!order) throw new NotFoundException();
+      if (!ADMIN_CANCELLABLE_STATUSES.includes(order.status)) {
+        throw new ConflictException({
+          code: "CANCELLATION_NOT_ALLOWED",
+          message: "This order cannot be cancelled",
+          details: { status: order.status },
+        });
+      }
+
+      const causeKey = `admin-cancel:${id}`;
+      const reason = `Administrative cancellation: ${dto.reasonCode}`;
+      if (order.status === "pending") {
+        await this.inventory.releaseActive(tx, id, reason, causeKey);
+      } else if (order.status === "paid" || order.status === "preparing") {
+        await this.inventory.returnConsumed(tx, id, reason, actorId, causeKey);
+      }
+
+      await tx.payment.update({
+        where: { orderId: id },
+        data: {
+          status: order.status === "pending" ? "cancelled" : "refund_pending",
+        },
+      });
+      // Fulfillment uses an optimistic update rather than the shared lock.
+      // Losing its CAS must roll back stock/payment changes made above.
+      const cancelled = await tx.order.updateMany({
+        where: { id, status: order.status },
+        data: {
+          status: "cancelled",
+          cancellationSource: "admin",
+          cancellationReason: dto.reasonCode,
+          cancelledById: actorId,
+          cancelledAt: new Date(),
+        },
+      });
+      if (cancelled.count !== 1) {
+        throw new ConflictException({
+          code: "CANCELLATION_NOT_ALLOWED",
+          message: "Order status changed before cancellation",
+        });
+      }
+      await tx.orderEvent.createMany({
+        data: [
+          {
+            orderId: id,
+            idempotencyKey: `${causeKey}:event:order.cancelled`,
+            type: "order.cancelled",
+            previousStatus: order.status,
+            nextStatus: "cancelled",
+            actorId,
+            metadata: {
+              source: "admin",
+              reasonCode: dto.reasonCode,
+              note: dto.note?.trim() || null,
+            },
+          },
+        ],
+        skipDuplicates: true,
+      });
+    });
+    return this.findAdminById(id);
+  }
+
   private buildAdminWhere(
     dto: ListOrdersQueryDto,
     guestOrderIds: string[],
@@ -593,6 +674,13 @@ const ADMIN_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
   expired: [],
   payment_review: [],
 };
+
+const ADMIN_CANCELLABLE_STATUSES: OrderStatus[] = [
+  "pending",
+  "paid",
+  "preparing",
+  "payment_review",
+];
 
 export function isValidAdminTransition(
   from: OrderStatus,

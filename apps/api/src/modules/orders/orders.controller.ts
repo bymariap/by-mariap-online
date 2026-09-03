@@ -18,6 +18,7 @@ import type { AuthUser } from "../../common/types/auth-user";
 import { OrdersService } from "./orders.service";
 import { CreateOrderDto } from "./dto/create-order.dto";
 import { UpdateOrderStatusDto } from "./dto/update-order-status.dto";
+import { CancelOrderDto } from "./dto/cancel-order.dto";
 import { ListOrdersQueryDto } from "./dto/list-orders-query.dto";
 import { ensureGuestToken, readGuestToken } from "../cart/guest-token";
 
@@ -83,5 +84,15 @@ export class OrdersController {
   @RequirePermissions("orders:write:status")
   setStatus(@Param("id") id: string, @Body() dto: UpdateOrderStatusDto) {
     return this.svc.updateStatus(id, dto.status);
+  }
+
+  @Post("admin/orders/:id/cancel")
+  @RequirePermissions("orders:write:cancel")
+  cancel(
+    @Param("id") id: string,
+    @Body() dto: CancelOrderDto,
+    @CurrentUser() user: AuthUser,
+  ) {
+    return this.svc.cancelAdmin(id, dto, user.id);
   }
 }
