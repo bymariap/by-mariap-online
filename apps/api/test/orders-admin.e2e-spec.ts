@@ -137,6 +137,125 @@ describe("Order admin authorization and state ownership E2E", () => {
     await writer.patch(`/admin/orders/${pending.id}/status`).send({ status: "cancelled" }).expect(409);
   });
 
+  it("requires orders:write:status to allocate inventory awaiting review", async () => {
+    const { order } = await createPaymentReviewOrder([3, 4]);
+    const path = `/admin/orders/${order.id}/allocate-inventory`;
+    await request(app.getHttpServer()).post(path).expect(401);
+
+    const reader = request.agent(app.getHttpServer());
+    await login(reader, readerEmail);
+    await reader.post(path).expect(403);
+    expect(await prisma.order.findUniqueOrThrow({ where: { id: order.id } }))
+      .toMatchObject({ status: "payment_review" });
+  });
+
+  it.each(["writer@example.test", generalWriterEmail, "wildcard@example.test"])(
+    "allows allocation with orders:write:status, broad permission, or wildcard for %s",
+    async (email) => {
+      const { order, products } = await createPaymentReviewOrder([3, 4]);
+      const agent = request.agent(app.getHttpServer());
+      await login(agent, email);
+
+      await agent.post(`/admin/orders/${order.id}/allocate-inventory`).expect(201);
+
+      expect(await prisma.order.findUniqueOrThrow({ where: { id: order.id } }))
+        .toMatchObject({ status: "paid" });
+      expect(await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } }))
+        .toMatchObject({ status: "approved" });
+      expect(await Promise.all(products.map((product) => prisma.product.findUniqueOrThrow({ where: { id: product.id } }))))
+        .toEqual([expect.objectContaining({ stockQuantity: 0 }), expect.objectContaining({ stockQuantity: 0 })]);
+      const actor = await prisma.user.findUniqueOrThrow({ where: { email } });
+      expect(await prisma.orderEvent.findFirstOrThrow({ where: { orderId: order.id, type: "order.paid" } }))
+        .toMatchObject({ actorId: actor.id, previousStatus: "payment_review", nextStatus: "paid" });
+    },
+  );
+
+  it("returns every shortage without a partial allocation, then consumes all stock exactly once after restock", async () => {
+    const { order, products } = await createPaymentReviewOrder([1, 0]);
+    const path = `/admin/orders/${order.id}/allocate-inventory`;
+    const writer = request.agent(app.getHttpServer());
+    await login(writer, writerEmail);
+
+    const unavailable = await writer.post(path).expect(409);
+    expect(unavailable.body).toMatchObject({
+      code: "INVENTORY_SHORTAGE",
+      message: "Insufficient stock for one or more products",
+      details: {
+        shortages: expect.arrayContaining([
+          { productId: products[0].id, productName: products[0].name, required: 3, available: 1, missing: 2 },
+          { productId: products[1].id, productName: products[1].name, required: 4, available: 0, missing: 4 },
+        ]),
+      },
+    });
+    expect(unavailable.body.details.shortages).toHaveLength(2);
+    expect(await Promise.all(products.map((product) => prisma.product.findUniqueOrThrow({ where: { id: product.id } }))))
+      .toEqual([expect.objectContaining({ stockQuantity: 1 }), expect.objectContaining({ stockQuantity: 0 })]);
+    expect(await prisma.order.findUniqueOrThrow({ where: { id: order.id } }))
+      .toMatchObject({ status: "payment_review" });
+    expect(await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } }))
+      .toMatchObject({ status: "approved" });
+    expect(await prisma.inventoryReservation.count({ where: { orderId: order.id } })).toBe(0);
+    expect(await prisma.inventoryMovement.count({ where: { orderId: order.id } })).toBe(0);
+    expect(await prisma.orderEvent.count({ where: { orderId: order.id } })).toBe(0);
+
+    await prisma.product.update({ where: { id: products[0].id }, data: { stockQuantity: 3 } });
+    await prisma.product.update({ where: { id: products[1].id }, data: { stockQuantity: 4 } });
+    const allocated = await writer.post(path).expect(201);
+    expect(allocated.body).toMatchObject({ status: "paid", payment: { status: "approved" } });
+    expect(await Promise.all(products.map((product) => prisma.product.findUniqueOrThrow({ where: { id: product.id } }))))
+      .toEqual([expect.objectContaining({ stockQuantity: 0 }), expect.objectContaining({ stockQuantity: 0 })]);
+    expect(await prisma.inventoryReservation.findMany({ where: { orderId: order.id } }))
+      .toEqual([expect.objectContaining({ status: "consumed", expiresAt: null })]);
+    const movements = await prisma.inventoryMovement.findMany({ where: { orderId: order.id } });
+    const events = await prisma.orderEvent.findMany({ where: { orderId: order.id } });
+    expect(movements).toHaveLength(2);
+    expect(events).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: "inventory.acquired" }),
+      expect.objectContaining({ type: "order.paid" }),
+    ]));
+
+    const retry = await writer.post(path).expect(409);
+    expect(retry.body.code).toBe("INVALID_ORDER_TRANSITION");
+    expect(await prisma.inventoryMovement.findMany({ where: { orderId: order.id } })).toEqual(movements);
+    expect(await prisma.orderEvent.findMany({ where: { orderId: order.id } })).toEqual(events);
+    expect(await Promise.all(products.map((product) => prisma.product.findUniqueOrThrow({ where: { id: product.id } }))))
+      .toEqual([expect.objectContaining({ stockQuantity: 0 }), expect.objectContaining({ stockQuantity: 0 })]);
+  });
+
+  it("rolls back the first decrement when the second acquisition CAS loses after preflight", async () => {
+    const { order, products } = await createPaymentReviewOrder([1, 1], [1, 1]);
+    const writer = request.agent(app.getHttpServer());
+    await login(writer, writerEmail);
+    const inventory = app.get(OrderInventoryService);
+    const original = inventory.getShortages.bind(inventory);
+    let reads = 0;
+    const race = jest.spyOn(inventory, "getShortages").mockImplementation(async (tx, items) => {
+      const shortages = await original(tx, items);
+      if (++reads === 2) {
+        expect(shortages).toEqual([]);
+        await prisma.product.update({ where: { id: products[1].id }, data: { stockQuantity: { decrement: 1 } } });
+      }
+      return shortages;
+    });
+    try {
+      const response = await writer.post(`/admin/orders/${order.id}/allocate-inventory`).expect(409);
+      expect(response.body.code).toBe("INVENTORY_SHORTAGE");
+    } finally {
+      race.mockRestore();
+    }
+    expect(await prisma.product.findUniqueOrThrow({ where: { id: products[0].id } }))
+      .toMatchObject({ stockQuantity: 1 });
+    expect(await prisma.product.findUniqueOrThrow({ where: { id: products[1].id } }))
+      .toMatchObject({ stockQuantity: 0 });
+    expect(await prisma.order.findUniqueOrThrow({ where: { id: order.id } }))
+      .toMatchObject({ status: "payment_review" });
+    expect(await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } }))
+      .toMatchObject({ status: "approved" });
+    expect(await prisma.inventoryReservation.count({ where: { orderId: order.id } })).toBe(0);
+    expect(await prisma.inventoryMovement.count({ where: { orderId: order.id } })).toBe(0);
+    expect(await prisma.orderEvent.count({ where: { orderId: order.id } })).toBe(0);
+  });
+
   it("lets signed Wompi webhooks alone move pending orders to paid or cancelled", async () => {
     const paid = await createOrder("pending");
     await sendWompiEvent(paid.reference, "APPROVED");
@@ -361,6 +480,48 @@ describe("Order admin authorization and state ownership E2E", () => {
       }
       return order;
     });
+  }
+
+  async function createPaymentReviewOrder(
+    stocks: [number, number],
+    quantities: [number, number] = [3, 4],
+  ) {
+    orderSequence += 1;
+    const reference = `ADMIN-ALLOCATE-${orderSequence}`;
+    const products = await Promise.all(stocks.map((stockQuantity, index) => prisma.product.create({
+      data: {
+        name: `${reference}-${index + 1}`,
+        slug: `${reference}-${index + 1}`.toLowerCase(),
+        description: "Admin inventory allocation fixture",
+        priceCop: 5000,
+        stockQuantity,
+        status: "published",
+      },
+    })));
+    const order = await prisma.order.create({
+      data: {
+        reference,
+        status: "payment_review",
+        subtotal: (quantities[0] + quantities[1]) * 5000,
+        shippingCost: 0,
+        total: (quantities[0] + quantities[1]) * 5000,
+        shippingAddress: { fullName: "Guest Allocation Test", city: "Medellín" },
+        shippingMethod: "Pickup",
+        guestEmail: "guest-allocation@example.test",
+        guestPhone: "3001234567",
+        items: {
+          create: products.map((product, index) => ({
+            productId: product.id,
+            nameSnapshot: product.name,
+            quantity: quantities[index],
+            unitPriceSnapshot: 5000,
+          })),
+        },
+        payment: { create: { provider: "wompi", status: "approved", amount: (quantities[0] + quantities[1]) * 5000, currency: "COP" } },
+      },
+      include: { items: true },
+    });
+    return { order, products };
   }
 
   function pauseNextOrderLock() {

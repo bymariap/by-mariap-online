@@ -86,6 +86,12 @@ export class OrdersController {
     return this.svc.updateStatus(id, dto.status);
   }
 
+  @Post("admin/orders/:id/allocate-inventory")
+  @RequirePermissions("orders:write:status")
+  allocateInventory(@Param("id") id: string, @CurrentUser() user: AuthUser) {
+    return this.svc.allocateInventory(id, user.id);
+  }
+
   @Post("admin/orders/:id/cancel")
   @RequirePermissions("orders:write:cancel")
   cancel(

@@ -20,7 +20,11 @@ import {
 import { ListOrdersQueryDto } from "./dto/list-orders-query.dto";
 import { OrderInventoryService } from "./order-inventory.service";
 import { readReservationTtlMinutes } from "./reservation-config";
-import { cartChangedError } from "./order-errors";
+import {
+  cartChangedError,
+  OrderInventoryError,
+  outOfStockError,
+} from "./order-errors";
 import { OrderLockService } from "./order-lock.service";
 import { CancelOrderDto } from "./dto/cancel-order.dto";
 
@@ -346,6 +350,91 @@ export class OrdersService {
     });
     if (updated.count === 0) {
       throw new ConflictException("Order status changed before this update");
+    }
+    return this.findAdminById(id);
+  }
+
+  async allocateInventory(id: string, actorId: string): Promise<OrderAdminDTO> {
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        await this.orderLock.lock(tx, id);
+        const order = await tx.order.findUnique({
+          where: { id },
+          select: {
+            id: true,
+            status: true,
+            items: {
+              select: { id: true, productId: true, quantity: true },
+              orderBy: { id: "asc" },
+            },
+            payment: { select: { status: true } },
+          },
+        });
+        if (!order) throw new NotFoundException();
+        if (
+          order.status !== "payment_review" ||
+          order.payment?.status !== "approved"
+        ) {
+          throw new ConflictException({
+            code: "INVALID_ORDER_TRANSITION",
+            message: "Inventory can only be allocated to an approved payment_review order",
+          });
+        }
+
+        const items = order.items.map((item) => ({
+          orderItemId: item.id,
+          productId: item.productId,
+          quantity: item.quantity,
+        }));
+        const shortages = await this.inventory.getShortages(tx, items);
+        if (shortages.length > 0) throw outOfStockError(shortages);
+
+        await this.inventory.tryAcquireConsumed(
+          tx,
+          order.id,
+          items,
+          `admin-allocate-inventory:${order.id}`,
+        );
+        const updated = await tx.order.updateMany({
+          where: { id: order.id, status: "payment_review" },
+          data: { status: "paid" },
+        });
+        if (updated.count !== 1) {
+          throw new ConflictException({
+            code: "INVALID_ORDER_TRANSITION",
+            message: "Order status changed before inventory allocation",
+          });
+        }
+        await tx.orderEvent.createMany({
+          data: [
+            {
+              orderId: order.id,
+              idempotencyKey: `admin-allocate-inventory:${order.id}:event:order.paid`,
+              type: "order.paid",
+              previousStatus: "payment_review",
+              nextStatus: "paid",
+              actorId,
+              metadata: { source: "admin_inventory_allocation" },
+            },
+          ],
+          skipDuplicates: true,
+        });
+      });
+    } catch (error) {
+      if (error instanceof OrderInventoryError) {
+        const response = error.getResponse() as {
+          code?: string;
+          details?: { shortages?: unknown };
+        };
+        if (response.code === "OUT_OF_STOCK") {
+          throw new ConflictException({
+            code: "INVENTORY_SHORTAGE",
+            message: "Insufficient stock for one or more products",
+            details: { shortages: response.details?.shortages ?? [] },
+          });
+        }
+      }
+      throw error;
     }
     return this.findAdminById(id);
   }

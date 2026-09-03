@@ -1420,3 +1420,129 @@ describe("OrdersService.cancelAdmin", () => {
     expect(orderLock.lock).toHaveBeenCalledWith(tx, "missing");
   });
 });
+
+describe("OrdersService.allocateInventory", () => {
+  beforeEach(() => {
+    mockReset(prisma);
+    mockReset(inventory);
+    mockReset(orderLock);
+  });
+
+  function transactionWith(status: string, paymentStatus: string) {
+    const tx = {
+      order: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: "o1",
+          status,
+          payment: { status: paymentStatus },
+          items: [
+            { id: "oi1", productId: "p1", quantity: 3 },
+            { id: "oi2", productId: "p2", quantity: 4 },
+          ],
+        }),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      orderEvent: { createMany: jest.fn().mockResolvedValue({ count: 1 }) },
+    };
+    (prisma.$transaction as any).mockImplementationOnce(async (work: any) =>
+      work(tx),
+    );
+    (prisma.order as any).findUnique.mockResolvedValueOnce({
+      ...adminOrder,
+      status: "paid",
+      payment: { ...adminOrder.payment, status: "approved" },
+    });
+    return tx;
+  }
+
+  it("returns every shortage before acquiring any inventory for a paid payment_review order", async () => {
+    const tx = transactionWith("payment_review", "approved");
+    (inventory.getShortages as jest.Mock).mockResolvedValueOnce([
+      { productId: "p1", productName: "One", required: 3, available: 1, missing: 2 },
+      { productId: "p2", productName: "Two", required: 4, available: 0, missing: 4 },
+    ]);
+
+    await expect(svc.allocateInventory("o1", "admin-1")).rejects.toMatchObject({
+      status: 409,
+      response: {
+        code: "INVENTORY_SHORTAGE",
+        details: {
+          shortages: [
+            { productId: "p1", productName: "One", required: 3, available: 1, missing: 2 },
+            { productId: "p2", productName: "Two", required: 4, available: 0, missing: 4 },
+          ],
+        },
+      },
+    });
+    expect(orderLock.lock).toHaveBeenCalledWith(tx, "o1");
+    expect(inventory.tryAcquireConsumed).not.toHaveBeenCalled();
+    expect(tx.order.updateMany).not.toHaveBeenCalled();
+    expect(tx.orderEvent.createMany).not.toHaveBeenCalled();
+  });
+
+  it("rejects allocation outside payment_review without inventory side effects", async () => {
+    const tx = transactionWith("paid", "approved");
+
+    await expect(svc.allocateInventory("o1", "admin-1")).rejects.toMatchObject({
+      status: 409,
+      response: expect.objectContaining({ code: "INVALID_ORDER_TRANSITION" }),
+    });
+    expect(inventory.getShortages).not.toHaveBeenCalled();
+    expect(inventory.tryAcquireConsumed).not.toHaveBeenCalled();
+    expect(tx.order.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("rejects a payment_review order whose payment is not approved", async () => {
+    const tx = transactionWith("payment_review", "pending");
+
+    await expect(svc.allocateInventory("o1", "admin-1")).rejects.toMatchObject({
+      status: 409,
+      response: expect.objectContaining({ code: "INVALID_ORDER_TRANSITION" }),
+    });
+    expect(inventory.getShortages).not.toHaveBeenCalled();
+    expect(inventory.tryAcquireConsumed).not.toHaveBeenCalled();
+    expect(tx.order.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("acquires all items, records the administrative transition, and leaves payment approved", async () => {
+    const tx = transactionWith("payment_review", "approved");
+    (inventory.getShortages as jest.Mock).mockResolvedValueOnce([]);
+    (inventory.tryAcquireConsumed as jest.Mock).mockResolvedValueOnce({
+      id: "reservation-1",
+      status: "consumed",
+      expiresAt: null,
+      items: [],
+    });
+
+    const out = await svc.allocateInventory("o1", "admin-1");
+
+    expect(inventory.tryAcquireConsumed).toHaveBeenCalledWith(
+      tx,
+      "o1",
+      [
+        { orderItemId: "oi1", productId: "p1", quantity: 3 },
+        { orderItemId: "oi2", productId: "p2", quantity: 4 },
+      ],
+      "admin-allocate-inventory:o1",
+    );
+    expect(tx.order.updateMany).toHaveBeenCalledWith({
+      where: { id: "o1", status: "payment_review" },
+      data: { status: "paid" },
+    });
+    expect(tx.orderEvent.createMany).toHaveBeenCalledWith({
+      data: [
+        {
+          orderId: "o1",
+          idempotencyKey: "admin-allocate-inventory:o1:event:order.paid",
+          type: "order.paid",
+          previousStatus: "payment_review",
+          nextStatus: "paid",
+          actorId: "admin-1",
+          metadata: { source: "admin_inventory_allocation" },
+        },
+      ],
+      skipDuplicates: true,
+    });
+    expect(out).toMatchObject({ status: "paid", payment: { status: "approved" } });
+  });
+});
