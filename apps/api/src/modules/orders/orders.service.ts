@@ -165,6 +165,44 @@ export class OrdersService {
     return this.findBuyerOrder({ reference }, buyer);
   }
 
+  /**
+   * Reads only the fields needed to create a payment intent, after applying
+   * the same ownership check used by all buyer order reads.
+   */
+  async findPayableByReference(reference: string, buyer: OrderBuyer) {
+    const ownership = await this.prisma.order.findUnique({
+      where: { reference },
+      select: { customerId: true, guestAccessTokenHash: true },
+    });
+    this.assertBuyerAccess(ownership, buyer);
+
+    const order = await this.prisma.order.findUnique({
+      where: { reference },
+      select: {
+        id: true,
+        reference: true,
+        status: true,
+        total: true,
+        payment: { select: { status: true } },
+        reservations: {
+          orderBy: { createdAt: "desc" },
+          take: 1,
+          select: { status: true, expiresAt: true },
+        },
+      },
+    });
+    if (!order) throw new NotFoundException();
+
+    return {
+      id: order.id,
+      reference: order.reference,
+      status: order.status,
+      total: order.total,
+      payment: order.payment ? { status: order.payment.status } : null,
+      reservation: order.reservations[0] ?? null,
+    };
+  }
+
   async findMineById(id: string, userId: string) {
     return this.findBuyerOrder({ id }, { userId });
   }

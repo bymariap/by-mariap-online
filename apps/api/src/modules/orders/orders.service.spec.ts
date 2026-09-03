@@ -978,6 +978,26 @@ describe("OrdersService buyer access", () => {
     updatedAt: new Date(),
   };
 
+  it("returns only payment-intent data to the authenticated owner", async () => {
+    (prisma.order as any).findUnique
+      .mockResolvedValueOnce({ customerId: "u1", guestAccessTokenHash: null })
+      .mockResolvedValueOnce({
+        ...buyerOrder,
+        total: 100000,
+        payment: { status: "pending", rawPayload: { secret: "nope" } },
+        reservations: [{ status: "active", expiresAt: new Date("2026-09-01T12:30:00.000Z") }],
+      });
+
+    await expect(svc.findPayableByReference("BMR-1", { userId: "u1" })).resolves.toEqual({
+      id: "o1",
+      reference: "BMR-1",
+      status: "pending",
+      total: 100000,
+      payment: { status: "pending" },
+      reservation: { status: "active", expiresAt: new Date("2026-09-01T12:30:00.000Z") },
+    });
+  });
+
   it("returns an order by reference to its authenticated owner", async () => {
     (prisma.order as any).findUnique
       .mockResolvedValueOnce({

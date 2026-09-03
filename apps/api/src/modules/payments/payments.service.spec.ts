@@ -11,6 +11,7 @@ import { computeEventSignature } from "./wompi.crypto";
 import { OrdersService } from "../orders/orders.service";
 import { OrderInventoryService } from "../orders/order-inventory.service";
 import { OrderLockService } from "../orders/order-lock.service";
+import { OrderInventoryError } from "../orders/order-errors";
 
 const prisma = mockDeep<PrismaService>();
 const wompi = mockDeep<WompiClient>();
@@ -70,14 +71,22 @@ describe("PaymentsService.createIntent", () => {
     mockReset(orders);
     mockReset(inventory);
     mockReset(orderLock);
+    jest.useFakeTimers().setSystemTime(new Date("2026-09-01T12:00:00.000Z"));
   });
 
-  it("returns intent data for an owned pending order", async () => {
-    orders.findByReference.mockResolvedValueOnce({
+  afterEach(() => jest.useRealTimers());
+
+  it("returns intent data for an owned order with a live pending reservation", async () => {
+    (orders as any).findPayableByReference.mockResolvedValueOnce({
       id: "o1",
       reference: "BMR-1",
       status: "pending",
       total: 100000,
+      payment: { status: "pending" },
+      reservation: {
+        status: "active",
+        expiresAt: "2026-09-01T12:30:00.000Z",
+      },
     } as any);
     wompi.buildIntent.mockReturnValueOnce({
       reference: "BMR-1",
@@ -88,7 +97,7 @@ describe("PaymentsService.createIntent", () => {
     });
     const out = await svc.createIntent("BMR-1", { userId: "u1" });
     expect(out.amountInCents).toBe(10000000);
-    expect(orders.findByReference).toHaveBeenCalledWith("BMR-1", {
+    expect((orders as any).findPayableByReference).toHaveBeenCalledWith("BMR-1", {
       userId: "u1",
     });
     expect(wompi.buildIntent).toHaveBeenCalledWith({
@@ -97,12 +106,14 @@ describe("PaymentsService.createIntent", () => {
     });
   });
 
-  it("rejects intent for non-pending order", async () => {
-    orders.findByReference.mockResolvedValueOnce({
+  it("rejects intent for a non-pending order", async () => {
+    (orders as any).findPayableByReference.mockResolvedValueOnce({
       id: "o1",
       reference: "BMR-1",
       status: "paid",
       total: 100000,
+      payment: { status: "pending" },
+      reservation: { status: "active", expiresAt: "2026-09-01T12:30:00.000Z" },
     } as any);
     await expect(
       svc.createIntent("BMR-1", { userId: "u1" }),
@@ -111,25 +122,65 @@ describe("PaymentsService.createIntent", () => {
   });
 
   it.each([
-    ["a foreign authenticated user", { userId: "u2" }],
-    ["a guest with a different token", { guestToken: "wrong-token" }],
-    ["a missing order", { userId: "u1" }],
-  ])("does not build an intent for %s", async (_case, buyer) => {
-    orders.findByReference.mockRejectedValueOnce(new NotFoundException());
-
-    await expect(svc.createIntent("BMR-X", buyer)).rejects.toBeInstanceOf(
-      NotFoundException,
-    );
-    expect(orders.findByReference).toHaveBeenCalledWith("BMR-X", buyer);
-    expect(wompi.buildIntent).not.toHaveBeenCalled();
-  });
-
-  it("passes a guest token to the same ownership check", async () => {
-    orders.findByReference.mockResolvedValueOnce({
+    ["an expired active reservation", { status: "active", expiresAt: "2026-09-01T11:59:59.999Z" }, "ORDER_EXPIRED"],
+    ["a missing reservation", null, "RESERVATION_INACTIVE"],
+    ["a released reservation", { status: "released", expiresAt: "2026-09-01T12:30:00.000Z" }, "RESERVATION_INACTIVE"],
+  ])("returns 409 %s without building a Wompi intent", async (_case, reservation, code) => {
+    (orders as any).findPayableByReference.mockResolvedValueOnce({
       id: "o1",
       reference: "BMR-1",
       status: "pending",
       total: 100000,
+      payment: { status: "pending" },
+      reservation,
+    });
+
+    await expect(svc.createIntent("BMR-1", { userId: "u1" })).rejects.toMatchObject({
+      response: expect.objectContaining({ code }),
+      status: 409,
+    } as Partial<OrderInventoryError>);
+    expect(wompi.buildIntent).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a non-pending payment", "approved"],
+    ["a missing payment", null],
+  ])("does not build an intent for %s", async (_case, payment) => {
+    (orders as any).findPayableByReference.mockResolvedValueOnce({
+      id: "o1",
+      reference: "BMR-1",
+      status: "pending",
+      total: 100000,
+      payment: payment && { status: payment },
+      reservation: { status: "active", expiresAt: "2026-09-01T12:30:00.000Z" },
+    });
+
+    await expect(svc.createIntent("BMR-1", { userId: "u1" })).rejects.toBeInstanceOf(BadRequestException);
+    expect(wompi.buildIntent).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a foreign authenticated user", { userId: "u2" }],
+    ["a guest with a different token", { guestToken: "wrong-token" }],
+    ["a missing order", { userId: "u1" }],
+  ])("does not build an intent for %s", async (_case, buyer) => {
+    (orders as any).findPayableByReference.mockRejectedValueOnce(new NotFoundException());
+
+    await expect(svc.createIntent("BMR-X", buyer)).rejects.toBeInstanceOf(
+      NotFoundException,
+    );
+    expect((orders as any).findPayableByReference).toHaveBeenCalledWith("BMR-X", buyer);
+    expect(wompi.buildIntent).not.toHaveBeenCalled();
+  });
+
+  it("passes a guest token to the same ownership check", async () => {
+    (orders as any).findPayableByReference.mockResolvedValueOnce({
+      id: "o1",
+      reference: "BMR-1",
+      status: "pending",
+      total: 100000,
+      payment: { status: "pending" },
+      reservation: { status: "active", expiresAt: "2026-09-01T12:30:00.000Z" },
     } as any);
     wompi.buildIntent.mockReturnValueOnce({
       reference: "BMR-1",
@@ -141,7 +192,7 @@ describe("PaymentsService.createIntent", () => {
 
     await svc.createIntent("BMR-1", { guestToken: "guest-token-1" });
 
-    expect(orders.findByReference).toHaveBeenCalledWith(
+    expect((orders as any).findPayableByReference).toHaveBeenCalledWith(
       "BMR-1",
       { guestToken: "guest-token-1" },
     );

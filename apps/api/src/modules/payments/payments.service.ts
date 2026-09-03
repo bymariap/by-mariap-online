@@ -11,6 +11,7 @@ import { OrderBuyer, OrdersService } from "../orders/orders.service";
 import { PaymentStatus } from "@prisma/client";
 import { OrderInventoryService } from "../orders/order-inventory.service";
 import { OrderLockService } from "../orders/order-lock.service";
+import { OrderInventoryError } from "../orders/order-errors";
 
 @Injectable()
 export class PaymentsService {
@@ -23,9 +24,31 @@ export class PaymentsService {
   ) {}
 
   async createIntent(orderReference: string, buyer: OrderBuyer) {
-    const order = await this.orders.findByReference(orderReference, buyer);
+    const order = await this.orders.findPayableByReference(orderReference, buyer);
+    if (order.status === "expired") {
+      throw new OrderInventoryError({
+        code: "ORDER_EXPIRED",
+        message: "Order has expired",
+      });
+    }
     if (order.status !== "pending") {
       throw new BadRequestException("Order not pending");
+    }
+    if (order.payment?.status !== "pending") {
+      throw new BadRequestException("Payment not pending");
+    }
+    const reservation = order.reservation;
+    if (!reservation || reservation.status !== "active") {
+      throw new OrderInventoryError({
+        code: "RESERVATION_INACTIVE",
+        message: "Order does not have an active inventory reservation",
+      });
+    }
+    if (!reservation.expiresAt || new Date(reservation.expiresAt).getTime() <= Date.now()) {
+      throw new OrderInventoryError({
+        code: "ORDER_EXPIRED",
+        message: "Order inventory reservation has expired",
+      });
     }
     return this.wompi.buildIntent({
       reference: order.reference,
