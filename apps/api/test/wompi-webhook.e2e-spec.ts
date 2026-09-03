@@ -176,11 +176,20 @@ describe("Wompi webhook E2E", () => {
     // must not choose the order; the API resolves it from the signed tx id.
     approved.body.data.transaction.reference = "BMR-TAMPERED-SAME-AMOUNT";
 
-    // Concurrent duplicate deliveries must share one atomic claim.
-    await Promise.all([
+    // Hold the real event lock until PostgreSQL observes BOTH deliveries waiting.
+    // This proves overlap; a sequential replay cannot satisfy the barrier.
+    const releaseEventLock = await holdEventLock(approved.checksum);
+    const deliveries = Promise.all([
       postWompiEvent(approved).expect(201),
       postWompiEvent(approved).expect(201),
-    ]);
+    ]).then(() => null, (error: unknown) => error);
+    try {
+      await waitForQueuedDeliveries(approved.checksum, 2);
+    } finally {
+      await releaseEventLock();
+      await deliveries;
+    }
+    expect(await deliveries).toBeNull();
 
     // 5. Verify state
     const order = await prisma.order.findUniqueOrThrow({
@@ -205,6 +214,9 @@ describe("Wompi webhook E2E", () => {
     });
     expect(afterReplay.stockQuantity).toBe(startStock - 2);
     expect(await prisma.inventoryMovement.count({ where: { orderId: order.id, type: "consume" } })).toBe(1);
+    expect(await prisma.inventoryReservation.count({ where: { orderId: order.id } })).toBe(1);
+    expect(await prisma.inventoryReservation.count({ where: { orderId: order.id, status: "consumed" } })).toBe(1);
+    expect(await prisma.orderEvent.count({ where: { orderId: order.id, type: "inventory.consumed" } })).toBe(1);
     expect(await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } })).toMatchObject({ status: "approved" });
     expect(await prisma.webhookLog.findUniqueOrThrow({
       where: { provider_eventKey: { provider: "wompi", eventKey: approved.checksum } },
@@ -279,6 +291,47 @@ describe("Wompi webhook E2E", () => {
       }),
     ).toBe(1);
   });
+
+  async function holdEventLock(checksum: string): Promise<() => Promise<void>> {
+    let signalLocked!: () => void;
+    let release!: () => void;
+    const locked = new Promise<void>((resolve) => { signalLocked = resolve; });
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    const transaction = prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`
+        WITH event_lock AS (
+          SELECT pg_advisory_xact_lock(hashtext('wompi'), hashtext(${checksum}))
+        )
+        SELECT 1::int AS "acquired" FROM event_lock
+      `;
+      signalLocked();
+      await released;
+    }, { timeout: 10_000 });
+    await Promise.race([locked, transaction]);
+    return async () => {
+      release();
+      await transaction;
+    };
+  }
+
+  async function waitForQueuedDeliveries(checksum: string, expected: number) {
+    const deadline = Date.now() + 3_000;
+    let waiting = 0;
+    do {
+      const [row] = await prisma.$queryRaw<Array<{ waiting: number }>>`
+        SELECT count(*)::int AS waiting
+        FROM pg_locks
+        WHERE locktype = 'advisory' AND NOT granted
+          AND classid = hashtext('wompi')::oid
+          AND objid = hashtext(${checksum})::oid
+          AND objsubid = 2
+      `;
+      waiting = row.waiting;
+      if (waiting === expected) return;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    } while (Date.now() < deadline);
+    throw new Error(`Expected ${expected} concurrent Wompi deliveries waiting on the event lock; observed ${waiting}`);
+  }
 
   async function checkoutFixture(itemCount = 1) {
     const products = await Promise.all(Array.from({ length: itemCount }, (_, index) => {
