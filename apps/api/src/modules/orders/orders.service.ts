@@ -424,13 +424,45 @@ export class OrdersService {
       if (error instanceof OrderInventoryError) {
         const response = error.getResponse() as {
           code?: string;
-          details?: { shortages?: unknown };
         };
         if (response.code === "OUT_OF_STOCK") {
+          const shortages = await this.prisma.$transaction(async (tx) => {
+            await this.orderLock.lock(tx, id);
+            const order = await tx.order.findUnique({
+              where: { id },
+              select: {
+                id: true,
+                status: true,
+                items: {
+                  select: { id: true, productId: true, quantity: true },
+                  orderBy: { id: "asc" },
+                },
+                payment: { select: { status: true } },
+              },
+            });
+            if (!order) throw new NotFoundException();
+            if (
+              order.status !== "payment_review" ||
+              order.payment?.status !== "approved"
+            ) {
+              throw new ConflictException({
+                code: "INVALID_ORDER_TRANSITION",
+                message: "Inventory can only be allocated to an approved payment_review order",
+              });
+            }
+            return this.inventory.getShortages(
+              tx,
+              order.items.map((item) => ({
+                orderItemId: item.id,
+                productId: item.productId,
+                quantity: item.quantity,
+              })),
+            );
+          });
           throw new ConflictException({
             code: "INVENTORY_SHORTAGE",
             message: "Insufficient stock for one or more products",
-            details: { shortages: response.details?.shortages ?? [] },
+            details: { shortages },
           });
         }
       }

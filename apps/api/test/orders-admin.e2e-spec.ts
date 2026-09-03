@@ -256,6 +256,53 @@ describe("Order admin authorization and state ownership E2E", () => {
     expect(await prisma.orderEvent.count({ where: { orderId: order.id } })).toBe(0);
   });
 
+  it("rechecks both later CAS losses after PostgreSQL rolls back its own earlier decrement", async () => {
+    const { order, products } = await createPaymentReviewOrder([1, 1, 1], [1, 1, 1]);
+    const sorted = [...products].sort((left, right) => left.id.localeCompare(right.id));
+    const writer = request.agent(app.getHttpServer());
+    await login(writer, writerEmail);
+    const inventory = app.get(OrderInventoryService);
+    const original = inventory.getShortages.bind(inventory);
+    let reads = 0;
+    const race = jest.spyOn(inventory, "getShortages").mockImplementation(async (tx, items) => {
+      const shortages = await original(tx, items);
+      if (++reads === 2) {
+        expect(shortages).toEqual([]);
+        await prisma.product.update({ where: { id: sorted[1].id }, data: { stockQuantity: { decrement: 1 } } });
+        await prisma.product.update({ where: { id: sorted[2].id }, data: { stockQuantity: { decrement: 1 } } });
+      }
+      return shortages;
+    });
+    try {
+      const response = await writer.post(`/admin/orders/${order.id}/allocate-inventory`).expect(409);
+      expect(response.body).toMatchObject({
+        code: "INVENTORY_SHORTAGE",
+        details: {
+          shortages: expect.arrayContaining([
+            { productId: sorted[1].id, productName: sorted[1].name, required: 1, available: 0, missing: 1 },
+            { productId: sorted[2].id, productName: sorted[2].name, required: 1, available: 0, missing: 1 },
+          ]),
+        },
+      });
+      expect(response.body.details.shortages).toHaveLength(2);
+    } finally {
+      race.mockRestore();
+    }
+    expect(await prisma.product.findUniqueOrThrow({ where: { id: sorted[0].id } }))
+      .toMatchObject({ stockQuantity: 1 });
+    expect(await prisma.product.findUniqueOrThrow({ where: { id: sorted[1].id } }))
+      .toMatchObject({ stockQuantity: 0 });
+    expect(await prisma.product.findUniqueOrThrow({ where: { id: sorted[2].id } }))
+      .toMatchObject({ stockQuantity: 0 });
+    expect(await prisma.order.findUniqueOrThrow({ where: { id: order.id } }))
+      .toMatchObject({ status: "payment_review" });
+    expect(await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } }))
+      .toMatchObject({ status: "approved" });
+    expect(await prisma.inventoryReservation.count({ where: { orderId: order.id } })).toBe(0);
+    expect(await prisma.inventoryMovement.count({ where: { orderId: order.id } })).toBe(0);
+    expect(await prisma.orderEvent.count({ where: { orderId: order.id } })).toBe(0);
+  });
+
   it("lets signed Wompi webhooks alone move pending orders to paid or cancelled", async () => {
     const paid = await createOrder("pending");
     await sendWompiEvent(paid.reference, "APPROVED");
@@ -483,8 +530,8 @@ describe("Order admin authorization and state ownership E2E", () => {
   }
 
   async function createPaymentReviewOrder(
-    stocks: [number, number],
-    quantities: [number, number] = [3, 4],
+    stocks: number[],
+    quantities: number[] = [3, 4],
   ) {
     orderSequence += 1;
     const reference = `ADMIN-ALLOCATE-${orderSequence}`;
@@ -502,9 +549,9 @@ describe("Order admin authorization and state ownership E2E", () => {
       data: {
         reference,
         status: "payment_review",
-        subtotal: (quantities[0] + quantities[1]) * 5000,
+        subtotal: quantities.reduce((sum, quantity) => sum + quantity, 0) * 5000,
         shippingCost: 0,
-        total: (quantities[0] + quantities[1]) * 5000,
+        total: quantities.reduce((sum, quantity) => sum + quantity, 0) * 5000,
         shippingAddress: { fullName: "Guest Allocation Test", city: "Medellín" },
         shippingMethod: "Pickup",
         guestEmail: "guest-allocation@example.test",
@@ -513,11 +560,11 @@ describe("Order admin authorization and state ownership E2E", () => {
           create: products.map((product, index) => ({
             productId: product.id,
             nameSnapshot: product.name,
-            quantity: quantities[index],
+            quantity: quantities[index]!,
             unitPriceSnapshot: 5000,
           })),
         },
-        payment: { create: { provider: "wompi", status: "approved", amount: (quantities[0] + quantities[1]) * 5000, currency: "COP" } },
+        payment: { create: { provider: "wompi", status: "approved", amount: quantities.reduce((sum, quantity) => sum + quantity, 0) * 5000, currency: "COP" } },
       },
       include: { items: true },
     });

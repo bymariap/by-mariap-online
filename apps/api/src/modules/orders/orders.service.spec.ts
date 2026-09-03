@@ -1457,10 +1457,14 @@ describe("OrdersService.allocateInventory", () => {
 
   it("returns every shortage before acquiring any inventory for a paid payment_review order", async () => {
     const tx = transactionWith("payment_review", "approved");
-    (inventory.getShortages as jest.Mock).mockResolvedValueOnce([
+    (prisma.$transaction as any).mockImplementationOnce(async (work: any) => work(tx));
+    const shortages = [
       { productId: "p1", productName: "One", required: 3, available: 1, missing: 2 },
       { productId: "p2", productName: "Two", required: 4, available: 0, missing: 4 },
-    ]);
+    ];
+    (inventory.getShortages as jest.Mock)
+      .mockResolvedValueOnce(shortages)
+      .mockResolvedValueOnce(shortages);
 
     await expect(svc.allocateInventory("o1", "admin-1")).rejects.toMatchObject({
       status: 409,
@@ -1544,5 +1548,87 @@ describe("OrdersService.allocateInventory", () => {
       skipDuplicates: true,
     });
     expect(out).toMatchObject({ status: "paid", payment: { status: "approved" } });
+  });
+
+  it("rechecks every shortage after a later acquisition CAS rolls back its earlier decrement", async () => {
+    const tx = transactionWith("payment_review", "approved");
+    const rereadTx = {
+      order: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: "o1",
+          status: "payment_review",
+          payment: { status: "approved" },
+          items: [
+            { id: "oi1", productId: "p1", quantity: 3 },
+            { id: "oi2", productId: "p2", quantity: 4 },
+          ],
+        }),
+      },
+    };
+    (prisma.$transaction as jest.Mock).mockReset();
+    (prisma.$transaction as any)
+      .mockImplementationOnce(async (work: any) => work(tx))
+      .mockImplementationOnce(async (work: any) => work(rereadTx));
+    (inventory.getShortages as jest.Mock)
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        { productId: "p1", productName: "One", required: 3, available: 1, missing: 2 },
+        { productId: "p2", productName: "Two", required: 4, available: 0, missing: 4 },
+      ]);
+    (inventory.tryAcquireConsumed as jest.Mock).mockRejectedValueOnce(
+      outOfStockError([
+        { productId: "p2", productName: "Two", required: 4, available: 0, missing: 4 },
+      ]),
+    );
+
+    await expect(svc.allocateInventory("o1", "admin-1")).rejects.toMatchObject({
+      status: 409,
+      response: {
+        code: "INVENTORY_SHORTAGE",
+        details: {
+          shortages: [
+            { productId: "p1", productName: "One", required: 3, available: 1, missing: 2 },
+            { productId: "p2", productName: "Two", required: 4, available: 0, missing: 4 },
+          ],
+        },
+      },
+    });
+    expect(orderLock.lock).toHaveBeenNthCalledWith(1, tx, "o1");
+    expect(orderLock.lock).toHaveBeenNthCalledWith(2, rereadTx, "o1");
+    expect(inventory.getShortages).toHaveBeenNthCalledWith(2, rereadTx, [
+      { orderItemId: "oi1", productId: "p1", quantity: 3 },
+      { orderItemId: "oi2", productId: "p2", quantity: 4 },
+    ]);
+  });
+
+  it("keeps a cancellation that wins between rollback and shortage reread", async () => {
+    const tx = transactionWith("payment_review", "approved");
+    const rereadTx = {
+      order: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: "o1",
+          status: "cancelled",
+          payment: { status: "refund_pending" },
+          items: [],
+        }),
+      },
+    };
+    (prisma.$transaction as jest.Mock).mockReset();
+    (prisma.$transaction as any)
+      .mockImplementationOnce(async (work: any) => work(tx))
+      .mockImplementationOnce(async (work: any) => work(rereadTx));
+    (inventory.getShortages as jest.Mock).mockResolvedValueOnce([]);
+    (inventory.tryAcquireConsumed as jest.Mock).mockRejectedValueOnce(
+      outOfStockError([
+        { productId: "p2", productName: "Two", required: 4, available: 0, missing: 4 },
+      ]),
+    );
+
+    await expect(svc.allocateInventory("o1", "admin-1")).rejects.toMatchObject({
+      status: 409,
+      response: expect.objectContaining({ code: "INVALID_ORDER_TRANSITION" }),
+    });
+    expect(inventory.getShortages).toHaveBeenCalledTimes(1);
+    expect(orderLock.lock).toHaveBeenNthCalledWith(2, rereadTx, "o1");
   });
 });
