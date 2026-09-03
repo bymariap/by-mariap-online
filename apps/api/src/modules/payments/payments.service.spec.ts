@@ -11,7 +11,7 @@ import { computeEventSignature } from "./wompi.crypto";
 import { OrdersService } from "../orders/orders.service";
 import { OrderInventoryService } from "../orders/order-inventory.service";
 import { OrderLockService } from "../orders/order-lock.service";
-import { OrderInventoryError } from "../orders/order-errors";
+import { OrderInventoryError, outOfStockError } from "../orders/order-errors";
 
 const prisma = mockDeep<PrismaService>();
 const wompi = mockDeep<WompiClient>();
@@ -303,7 +303,12 @@ describe("PaymentsService.processWebhook", () => {
     expect(orderLock.lock).toHaveBeenCalledWith(db, "o1");
     expect(db.order.updateMany).toHaveBeenCalledWith({
       where: { id: "o1", status: "pending" },
-      data: { status: "cancelled" },
+      data: {
+        status: "cancelled",
+        cancellationSource: "provider",
+        cancellationReason: `Payment ${providerStatus.toLowerCase()}`,
+        cancelledAt: expect.any(Date),
+      },
     });
     expect(inventory.releaseActive).toHaveBeenCalledWith(
       db,
@@ -313,33 +318,151 @@ describe("PaymentsService.processWebhook", () => {
     );
     expect(inventory.releaseActive).toHaveBeenCalledTimes(1);
     expect(db.payment.updateMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: { orderId: "o1", status: { not: "approved" } },
+      where: { orderId: "o1", status: { notIn: ["approved", "refund_pending", "refunded"] } },
       data: expect.objectContaining({ status: paymentStatus }),
     }));
   });
 
-  it("does not apply Task 5 late-approval recovery to a cancelled order", async () => {
+  it.each(["expired", "cancelled"])("reacquires every item on a late approval of %s/provider", async (status) => {
     const { body } = makeEvent("APPROVED", "BMR-1", "tx_retry");
     const db = webhookDb({
       order: {
         id: "o1",
         reference: "BMR-1",
-        status: "cancelled",
+        status,
+        cancellationSource: status === "cancelled" ? "provider" : "system",
         total: 100000,
         items: [{ id: "oi1", productId: "p1", quantity: 1 }],
         reservations: [{ status: "released" }],
       },
     });
+    inventory.tryAcquireConsumed.mockResolvedValueOnce({ id: "recovered", status: "consumed" } as any);
+    (prisma.$transaction as any).mockImplementationOnce(async (fn: any) => fn(db));
+
+    await svc.processWebhook(body);
+
+    expect(db.order.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: "o1", status },
+      data: expect.objectContaining({ status: "paid" }),
+    }));
+    expect(inventory.tryAcquireConsumed).toHaveBeenCalledWith(db, "o1", [
+      { orderItemId: "oi1", productId: "p1", quantity: 1 },
+    ], `webhook:wompi:${body.signature.checksum}`);
+    expect(inventory.consumeActive).not.toHaveBeenCalled();
+    expect(db.product.update).not.toHaveBeenCalled();
+    expect(db.payment.update).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ status: "approved", providerTxId: "tx_retry" }),
+    }));
+  });
+
+  it.each(["expired", "cancelled"])("rolls back a failed late acquisition for %s before marking payment_review", async (status) => {
+    const { body } = makeEvent("APPROVED");
+    const db = webhookDb({ order: {
+      id: "o1", reference: "BMR-1", status, cancellationSource: "provider", total: 100000,
+      items: [{ id: "oi1", productId: "p1", quantity: 2 }], reservations: [{ status: "released" }],
+    } });
+    inventory.tryAcquireConsumed.mockRejectedValueOnce(outOfStockError([
+      { productId: "p1", productName: "Product", required: 2, available: 1, missing: 1 },
+    ]));
+    (prisma.$transaction as any).mockImplementationOnce(async (fn: any) => fn(db));
+
+    await svc.processWebhook(body);
+
+    expect(db.$executeRaw.mock.calls.map(([sql]) => sql.join(""))).toEqual([
+      "SAVEPOINT wompi_inventory_acquisition",
+      "ROLLBACK TO SAVEPOINT wompi_inventory_acquisition",
+      "RELEASE SAVEPOINT wompi_inventory_acquisition",
+    ]);
+    expect(db.$executeRaw.mock.invocationCallOrder[1]).toBeLessThan(db.order.updateMany.mock.invocationCallOrder[0]);
+    expect(db.order.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ status: "payment_review" }),
+    }));
+    expect(db.payment.update).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ status: "approved" }),
+    }));
+  });
+
+  it("preserves administrative cancellation and marks an approved payment refund_pending", async () => {
+    const { body } = makeEvent("APPROVED");
+    const db = webhookDb({ order: {
+      id: "o1", reference: "BMR-1", status: "cancelled", cancellationSource: "admin", total: 100000,
+      items: [], reservations: [{ status: "released" }],
+    } });
     (prisma.$transaction as any).mockImplementationOnce(async (fn: any) => fn(db));
 
     await svc.processWebhook(body);
 
     expect(db.order.updateMany).not.toHaveBeenCalled();
     expect(inventory.consumeActive).not.toHaveBeenCalled();
-    expect(db.product.update).not.toHaveBeenCalled();
+    expect(inventory.tryAcquireConsumed).not.toHaveBeenCalled();
+    expect(inventory.releaseActive).not.toHaveBeenCalled();
     expect(db.payment.update).toHaveBeenCalledWith(expect.objectContaining({
-      data: expect.objectContaining({ status: "approved", providerTxId: "tx_retry" }),
+      data: expect.objectContaining({ status: "refund_pending" }),
     }));
+  });
+
+  it.each(["paid", "preparing", "shipped", "delivered", "payment_review"])("does not repeat inventory reconciliation for an approved payment in %s", async (status) => {
+    const { body } = makeEvent("APPROVED", "BMR-1", "tx_second_event");
+    const db = webhookDb({ order: {
+      id: "o1", reference: "BMR-1", status, total: 100000, items: [],
+      payment: { status: "approved" }, reservations: [{ status: "consumed" }],
+    } });
+    (prisma.$transaction as any).mockImplementationOnce(async (fn: any) => fn(db));
+    await svc.processWebhook(body);
+    expect(db.order.updateMany).not.toHaveBeenCalled();
+    expect(inventory.consumeActive).not.toHaveBeenCalled();
+    expect(inventory.tryAcquireConsumed).not.toHaveBeenCalled();
+  });
+
+  it.each(["approved", "refund_pending", "refunded"])("a rejection cannot cancel/release an order with payment %s", async (paymentStatus) => {
+    const { body } = makeEvent("ERROR");
+    const db = webhookDb({ order: {
+      id: "o1", reference: "BMR-1", status: "pending", total: 100000, items: [],
+      payment: { status: paymentStatus }, reservations: [{ status: "active" }],
+    } });
+    (prisma.$transaction as any).mockImplementationOnce(async (fn: any) => fn(db));
+    await svc.processWebhook(body);
+    expect(db.order.updateMany).not.toHaveBeenCalled();
+    expect(db.payment.updateMany).not.toHaveBeenCalled();
+    expect(inventory.releaseActive).not.toHaveBeenCalled();
+  });
+
+  it.each(["refund_pending", "refunded"])("approval does not overwrite payment %s", async (status) => {
+    const { body } = makeEvent("APPROVED");
+    const db = webhookDb({ order: {
+      id: "o1", reference: "BMR-1", status: "cancelled", cancellationSource: "admin", total: 100000,
+      items: [], payment: { status }, reservations: [{ status: "returned" }],
+    } });
+    (prisma.$transaction as any).mockImplementationOnce(async (fn: any) => fn(db));
+    await svc.processWebhook(body);
+    expect(db.payment.update).not.toHaveBeenCalled();
+    expect(db.order.updateMany).not.toHaveBeenCalled();
+    expect(inventory.tryAcquireConsumed).not.toHaveBeenCalled();
+  });
+
+  it("keeps unexpected acquisition errors retryable instead of marking payment_review", async () => {
+    const { body } = makeEvent("APPROVED");
+    const db = webhookDb({ order: {
+      id: "o1", reference: "BMR-1", status: "expired", total: 100000, items: [], reservations: [],
+    } });
+    inventory.tryAcquireConsumed.mockRejectedValueOnce(new Error("database failed"));
+    (prisma.$transaction as any).mockImplementationOnce(async (fn: any) => fn(db));
+    await expect(svc.processWebhook(body)).rejects.toThrow("database failed");
+    expect(db.webhookLog.update).not.toHaveBeenCalled();
+    expect(db.payment.update).not.toHaveBeenCalled();
+  });
+
+  it("puts an approval without an active pending reservation in payment_review", async () => {
+    const { body } = makeEvent("APPROVED");
+    const db = webhookDb({ order: {
+      id: "o1", reference: "BMR-1", status: "pending", total: 100000, items: [], reservations: [],
+    } });
+    (prisma.$transaction as any).mockImplementationOnce(async (fn: any) => fn(db));
+    await svc.processWebhook(body);
+    expect(db.order.updateMany).toHaveBeenCalledWith({
+      where: { id: "o1", status: "pending" }, data: { status: "payment_review" },
+    });
+    expect(inventory.tryAcquireConsumed).not.toHaveBeenCalled();
   });
 
   it("does not downgrade an approved payment when a rejection arrives later", async () => {
@@ -370,7 +493,7 @@ describe("PaymentsService.processWebhook", () => {
     });
     expect(db.order.findUnique).toHaveBeenNthCalledWith(2, {
       where: { id: "o1" },
-      include: { items: true, reservations: true },
+      include: { items: true, payment: true, reservations: true },
     });
   });
 
@@ -404,6 +527,8 @@ function webhookDb(options: {
     id: string;
     reference: string;
     status: string;
+    cancellationSource?: string;
+    payment?: { status: string };
     total: number;
     items: Array<{ id: string; productId: string; quantity: number }>;
     reservations?: Array<{ status: string }>;
@@ -417,8 +542,10 @@ function webhookDb(options: {
     items: [],
     reservations: [{ status: "active" }],
   };
+  order.payment ??= { status: "pending" };
   return {
     $queryRaw: jest.fn().mockResolvedValue([{ acquired: 1 }]),
+    $executeRaw: jest.fn().mockResolvedValue(0),
     webhookLog: {
       findUnique: jest.fn().mockResolvedValue(
         options.processedAt ? { processedAt: options.processedAt } : null,
