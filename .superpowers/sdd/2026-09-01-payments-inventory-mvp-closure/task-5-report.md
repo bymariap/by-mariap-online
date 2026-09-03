@@ -164,3 +164,62 @@ Resultado fresco: **exit 0, sin diagnósticos**.
 3. Los tests de expiración/cancelación administrativa preparan esos estados en una transacción local con lock e inventario reales; no afirman implementar los endpoints/job de tareas posteriores.
 4. Prisma emite el warning preexistente sobre `package.json#prisma`; Nest registra el error intencional del caso HTTP 500. Ninguno es un fallo de verificación.
 5. Se reutilizaron binarios instalados y mappings temporales locales. Los contenedores se detienen en el cleanup de cada suite; no se accedió a una base compartida ni se cambió configuración permanente.
+
+## Fix round 1/5 — Solapamiento verificable de duplicados APPROVED
+
+Commit separado del refuerzo: `174ee7c82355f0062bd2b01e8a8f411c3087e78e` — `test(payments): prove overlapping approved webhook deliveries`.
+
+### Evaluación y cambio acotado
+
+La inspección de la base `46d9031` confirmó que las dos entregas iniciales del caso principal ya se enviaban en `Promise.all`; la entrega secuencial era un tercer replay posterior. Se conserva ese envío concurrente y se refuerza la evidencia de solapamiento, además de las aserciones de unicidad que faltaban.
+
+- Una transacción de prueba adquiere el advisory lock Wompi del checksum antes de enviar las solicitudes HTTP.
+- Ambas solicitudes se inician juntas mediante `Promise.all`.
+- La prueba consulta `pg_locks` hasta observar exactamente dos solicitudes esperando el mismo lock; recién entonces lo libera y verifica ambas respuestas HTTP 201. El polling comprueba estado real, no supone concurrencia después de un sleep fijo.
+- La barrera se libera en `finally`, incluso si falla la condición.
+- Se preservan stock exacto `0`, orden `paid`, pago `approved` y un movimiento `consume`; se añaden conteos explícitos de una única reserva total, una única reserva `consumed` y un único evento `inventory.consumed` después del replay.
+
+El único archivo de implementación modificado en este fix es el spec E2E. `payments.service.ts` quedó idéntico a la base después de restaurar la mutación; `payments.module.ts` no se tocó. El Minor de ruido permanece fuera de alcance.
+
+### Comando E2E enfocado y RED por mutación
+
+Desde `apps/api`, se recrearon las mismas configuraciones temporales con mapping local de contratos documentadas arriba:
+
+```powershell
+$env:PATH = 'C:\Users\Theodoro\.cache\codex-runtimes\codex-primary-runtime\dependencies\node\bin;' + $env:PATH
+$env:npm_config_manage_package_manager_versions = 'false'
+& 'C:\Users\Theodoro\.cache\codex-runtimes\codex-primary-runtime\dependencies\node\bin\node.exe' --experimental-vm-modules ./node_modules/jest/bin/jest.js --config ./jest.task5.config.cjs test/wompi-webhook.e2e-spec.ts --runInBand --testNamePattern 'reserves at checkout and consumes APPROVED'
+```
+
+Primera ejecución con protección: **1 passed, 12 skipped, exit 0** contra PostgreSQL 16 real, observando las dos entregas bloqueadas.
+
+Mutation check: se sustituyó temporalmente solo la llamada SQL de producción `pg_advisory_xact_lock` por `json_build_array`, manteniendo el resto del flujo y los parámetros. Se repitió exactamente el mismo comando.
+
+RED observado: **1 failed, 12 skipped, exit 1**:
+
+```text
+Expected 2 concurrent Wompi deliveries waiting on the event lock; observed 0
+```
+
+También se reprodujo una colisión real de la restricción única `WebhookLog(provider,eventKey)` al crear el log sin serialización. No fue un error de setup: PostgreSQL inició, las seis migraciones se aplicaron y la prueba llegó a ambas solicitudes HTTP. La mutación se restauró antes del GREEN final y no está incluida en ningún commit.
+
+### GREEN final fresco
+
+Matriz webhook completa, con el mismo entorno anterior:
+
+```powershell
+& 'C:\Users\Theodoro\.cache\codex-runtimes\codex-primary-runtime\dependencies\node\bin\node.exe' --experimental-vm-modules ./node_modules/jest/bin/jest.js --config ./jest.task5.config.cjs test/wompi-webhook.e2e-spec.ts --runInBand
+```
+
+Resultado: **13 passed, 13 total, exit 0** sobre PostgreSQL 16/Testcontainers real. El caso principal reforzado pasó; también pasaron recuperación tardía, prioridad administrativa, rollback CAS multítem y retry del error inesperado.
+
+Unitarias de pagos y typecheck repetidos tras restaurar producción:
+
+```powershell
+& 'C:\Users\Theodoro\.cache\codex-runtimes\codex-primary-runtime\dependencies\node\bin\node.exe' ./node_modules/jest/bin/jest.js --config ./jest.task5.config.cjs src/modules/payments/payments.service.spec.ts --runInBand
+& 'C:\Users\Theodoro\.cache\codex-runtimes\codex-primary-runtime\dependencies\node\bin\node.exe' ./node_modules/typescript/bin/tsc --noEmit -p tsconfig.task5.json
+```
+
+Resultados: **39 passed, 39 total**; TypeScript **exit 0 sin diagnósticos**.
+
+`git diff --check` y `git diff --cached --check`: **exit 0**. El diff de `payments.service.ts` y `payments.module.ts` quedó vacío. Las configuraciones temporales se eliminaron antes del commit y los contenedores se detuvieron en el cleanup. Sin deploy, push, cambios de DB compartida ni cambios permanentes de producción.
