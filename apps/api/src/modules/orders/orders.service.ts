@@ -27,6 +27,7 @@ import {
 } from "./order-errors";
 import { OrderLockService } from "./order-lock.service";
 import { CancelOrderDto } from "./dto/cancel-order.dto";
+import { RecordRefundDto } from "./dto/record-refund.dto";
 
 export interface OrderBuyer {
   userId?: string;
@@ -521,6 +522,77 @@ export class OrdersService {
               reasonCode: dto.reasonCode,
               note: dto.note?.trim() || null,
             },
+          },
+        ],
+        skipDuplicates: true,
+      });
+    });
+    return this.findAdminById(id);
+  }
+
+  /**
+   * Records the outcome of a refund completed outside this application.
+   * It intentionally does not call Wompi or move money.
+   */
+  async recordRefund(
+    id: string,
+    dto: RecordRefundDto,
+    actorId: string,
+  ): Promise<OrderAdminDTO> {
+    await this.prisma.$transaction(async (tx) => {
+      await this.orderLock.lock(tx, id);
+      const order = await tx.order.findUnique({
+        where: { id },
+        select: {
+          id: true,
+          status: true,
+          payment: {
+            select: {
+              id: true,
+              status: true,
+              refund: { select: { id: true } },
+            },
+          },
+        },
+      });
+      if (!order) throw new NotFoundException();
+      if (order.payment?.refund) {
+        throw new ConflictException({
+          code: "REFUND_ALREADY_RECORDED",
+          message: "A completed refund is already recorded for this payment",
+        });
+      }
+      if (order.status !== "cancelled" || order.payment?.status !== "refund_pending") {
+        throw new ConflictException({
+          code: "REFUND_NOT_PENDING",
+          message: "Only cancelled orders with a refund_pending payment can record a refund",
+        });
+      }
+
+      const now = new Date();
+      await tx.paymentRefund.create({
+        data: {
+          paymentId: order.payment.id,
+          reference: dto.refundReference,
+          note: dto.note,
+          actorId,
+          createdAt: now,
+        },
+      });
+      await tx.payment.update({
+        where: { id: order.payment.id },
+        data: { status: "refunded" },
+      });
+      await tx.orderEvent.createMany({
+        data: [
+          {
+            orderId: id,
+            idempotencyKey: `admin-record-refund:${order.payment.id}:event:payment.refunded`,
+            type: "payment.refunded",
+            previousStatus: "cancelled",
+            nextStatus: "cancelled",
+            actorId,
+            metadata: { source: "manual_external_refund" },
           },
         ],
         skipDuplicates: true,

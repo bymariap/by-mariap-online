@@ -25,6 +25,8 @@ describe("Order admin authorization and state ownership E2E", () => {
   let unprivilegedEmail: string;
   const cancellerEmail = "canceller@example.test";
   const generalWriterEmail = "general-writer@example.test";
+  const refundRecorderEmail = "refund-recorder@example.test";
+  const financeEmail = "finance@example.test";
   const providerTransactions = new Map<string, WompiTransaction>();
   const password = "test-password-123";
   let orderSequence = 0;
@@ -80,6 +82,16 @@ describe("Order admin authorization and state ownership E2E", () => {
         { email: unprivilegedEmail, fullName: "Unprivileged", passwordHash, roleId: roles[3].id },
         { email: cancellerEmail, fullName: "Canceller", passwordHash, roleId: roles[4].id },
         { email: generalWriterEmail, fullName: "General Writer", passwordHash, roleId: roles[5].id },
+      ],
+    });
+    const [refundRole, financeRole] = await Promise.all([
+      createRole("orders-refund-recorder", ["orders:write:refund"]),
+      createRole("finance-reader", ["finance:read"]),
+    ]);
+    await prisma.user.createMany({
+      data: [
+        { email: refundRecorderEmail, fullName: "Refund Recorder", passwordHash, roleId: refundRole.id },
+        { email: financeEmail, fullName: "Finance", passwordHash, roleId: financeRole.id },
       ],
     });
   }, 180_000);
@@ -444,6 +456,73 @@ describe("Order admin authorization and state ownership E2E", () => {
       expect(await prisma.inventoryMovement.findMany({ where: { orderId: order.id } })).toEqual(movements);
     },
   );
+
+  it("requires the refund permission, normalizes its reference, and only records it once", async () => {
+    const order = await createOrder("paid");
+    const canceller = request.agent(app.getHttpServer());
+    await login(canceller, cancellerEmail);
+    await canceller.post(`/admin/orders/${order.id}/cancel`).send({ reasonCode: "customer_request" }).expect(201);
+    const path = `/admin/orders/${order.id}/refund`;
+    const body = { refundReference: "  BANK-REF-42  ", note: "  Bank portal confirmation  ", attachment: "not-accepted" };
+
+    for (const email of [financeEmail, readerEmail, writerEmail, unprivilegedEmail]) {
+      const agent = request.agent(app.getHttpServer());
+      await login(agent, email);
+      await agent.post(path).send(body).expect(403);
+    }
+    const recorder = request.agent(app.getHttpServer());
+    await login(recorder, refundRecorderEmail);
+    await recorder.post(path).send({ refundReference: "   " }).expect(400);
+    const response = await recorder.post(path).send(body).expect(201);
+    expect(response.body).toMatchObject({ status: "cancelled", payment: { status: "refunded" } });
+    const actor = await prisma.user.findUniqueOrThrow({ where: { email: refundRecorderEmail } });
+    expect(await prisma.paymentRefund.findUniqueOrThrow({ where: { paymentId: (await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } })).id } }))
+      .toMatchObject({ reference: "BANK-REF-42", note: "Bank portal confirmation", actorId: actor.id, createdAt: expect.any(Date) });
+    expect(await recorder.post(path).send(body).expect(409)).toMatchObject({ body: { code: "REFUND_ALREADY_RECORDED" } });
+    expect(await prisma.paymentRefund.count({ where: { payment: { orderId: order.id } } })).toBe(1);
+    expect(await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).toMatchObject({ status: "cancelled" });
+  });
+
+  it.each([refundRecorderEmail, generalWriterEmail, "wildcard@example.test"])(
+    "allows a completed refund record with specific, broad, or wildcard permission for %s",
+    async (email) => {
+      const order = await createOrder("paid");
+      const canceller = request.agent(app.getHttpServer());
+      await login(canceller, cancellerEmail);
+      await canceller.post(`/admin/orders/${order.id}/cancel`).send({ reasonCode: "customer_request" }).expect(201);
+      const agent = request.agent(app.getHttpServer());
+      await login(agent, email);
+
+      await agent.post(`/admin/orders/${order.id}/refund`).send({ refundReference: `REF-${email}` }).expect(201);
+      expect(await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } })).toMatchObject({ status: "refunded" });
+    },
+  );
+
+  it("serializes concurrent refund records so only one immutable row is committed", async () => {
+    const order = await createOrder("paid");
+    const canceller = request.agent(app.getHttpServer());
+    await login(canceller, cancellerEmail);
+    await canceller.post(`/admin/orders/${order.id}/cancel`).send({ reasonCode: "customer_request" }).expect(201);
+    const recorder = request.agent(app.getHttpServer());
+    await login(recorder, refundRecorderEmail);
+    const path = `/admin/orders/${order.id}/refund`;
+    const barrier = pauseNextOrderLock();
+    const first = recorder.post(path).send({ refundReference: "CONCURRENT-1" }).then((response) => response);
+    let second: Promise<{ status: number }> | undefined;
+    let responses: Array<{ status: number }> = [];
+    try {
+      await barrier.reached(first);
+      second = recorder.post(path).send({ refundReference: "CONCURRENT-2" }).then((response) => response);
+      await waitForOrderLockWaiter(order.id);
+    } finally {
+      barrier.resume();
+      try { responses = await Promise.all([first, second!]); }
+      finally { barrier.restore(); }
+    }
+    expect(responses.map((response) => response.status).sort()).toEqual([201, 409]);
+    expect(await prisma.paymentRefund.count({ where: { payment: { orderId: order.id } } })).toBe(1);
+    expect(await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } })).toMatchObject({ status: "refunded" });
+  });
 
   it("rolls back cancellation when fulfillment ships the order after the locked reread", async () => {
     const order = await createOrder("preparing");

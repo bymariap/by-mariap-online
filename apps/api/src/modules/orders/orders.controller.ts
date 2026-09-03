@@ -19,6 +19,7 @@ import { OrdersService } from "./orders.service";
 import { CreateOrderDto } from "./dto/create-order.dto";
 import { UpdateOrderStatusDto } from "./dto/update-order-status.dto";
 import { CancelOrderDto } from "./dto/cancel-order.dto";
+import { RecordRefundDto } from "./dto/record-refund.dto";
 import { ListOrdersQueryDto } from "./dto/list-orders-query.dto";
 import { ensureGuestToken, readGuestToken } from "../cart/guest-token";
 
@@ -100,5 +101,15 @@ export class OrdersController {
     @CurrentUser() user: AuthUser,
   ) {
     return this.svc.cancelAdmin(id, dto, user.id);
+  }
+
+  @Post("admin/orders/:id/refund")
+  @RequirePermissions("orders:write:refund")
+  recordRefund(
+    @Param("id") id: string,
+    @Body() dto: RecordRefundDto,
+    @CurrentUser() user: AuthUser,
+  ) {
+    return this.svc.recordRefund(id, dto, user.id);
   }
 }

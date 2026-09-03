@@ -1421,6 +1421,88 @@ describe("OrdersService.cancelAdmin", () => {
   });
 });
 
+describe("OrdersService.recordRefund", () => {
+  beforeEach(() => {
+    mockReset(prisma);
+    mockReset(inventory);
+    mockReset(orderLock);
+    jest.useFakeTimers().setSystemTime(new Date("2026-09-03T12:00:00.000Z"));
+  });
+
+  afterEach(() => jest.useRealTimers());
+
+  function transactionWith(status: string, payment: { id: string; status: string; refund?: { id: string } | null } | null) {
+    const tx = {
+      order: {
+        findUnique: jest.fn().mockResolvedValue({ id: "o1", status, payment }),
+      },
+      payment: { update: jest.fn().mockResolvedValue({}) },
+      paymentRefund: { create: jest.fn().mockResolvedValue({}) },
+      orderEvent: { createMany: jest.fn().mockResolvedValue({ count: 1 }) },
+    };
+    (prisma.$transaction as any).mockImplementationOnce(async (work: any) => work(tx));
+    (prisma.order as any).findUnique.mockResolvedValueOnce({
+      ...adminOrder,
+      status: "cancelled",
+      payment: { ...adminOrder.payment, status: "refunded" },
+    });
+    return tx;
+  }
+
+  it("records one completed external refund under the order lock without touching inventory", async () => {
+    const tx = transactionWith("cancelled", { id: "pay-1", status: "refund_pending", refund: null });
+
+    await svc.recordRefund("o1", { refundReference: "BANK-42", note: "Refund completed" }, "admin-1");
+
+    expect(orderLock.lock).toHaveBeenCalledWith(tx, "o1");
+    expect(tx.paymentRefund.create).toHaveBeenCalledWith({
+      data: {
+        paymentId: "pay-1",
+        reference: "BANK-42",
+        note: "Refund completed",
+        actorId: "admin-1",
+        createdAt: new Date("2026-09-03T12:00:00.000Z"),
+      },
+    });
+    expect(tx.payment.update).toHaveBeenCalledWith({
+      where: { id: "pay-1" },
+      data: { status: "refunded" },
+    });
+    expect(tx.orderEvent.createMany).toHaveBeenCalledWith({
+      data: [expect.objectContaining({
+        orderId: "o1", type: "payment.refunded", previousStatus: "cancelled", nextStatus: "cancelled", actorId: "admin-1",
+        metadata: { source: "manual_external_refund" },
+      })],
+      skipDuplicates: true,
+    });
+    expect(inventory.releaseActive).not.toHaveBeenCalled();
+    expect(inventory.returnConsumed).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["paid", "refund_pending"],
+    ["cancelled", "approved"],
+    ["cancelled", "refunded"],
+  ])("rejects %s/%s unless the cancelled payment awaits a refund", async (status, paymentStatus) => {
+    const tx = transactionWith(status, { id: "pay-1", status: paymentStatus, refund: null });
+
+    await expect(svc.recordRefund("o1", { refundReference: "BANK-42" }, "admin-1"))
+      .rejects.toMatchObject({ status: 409, response: expect.objectContaining({ code: "REFUND_NOT_PENDING" }) });
+    expect(tx.paymentRefund.create).not.toHaveBeenCalled();
+    expect(tx.payment.update).not.toHaveBeenCalled();
+  });
+
+  it("rejects a second sequential record without changing payment or creating another event", async () => {
+    const tx = transactionWith("cancelled", { id: "pay-1", status: "refund_pending", refund: { id: "refund-1" } });
+
+    await expect(svc.recordRefund("o1", { refundReference: "BANK-42" }, "admin-1"))
+      .rejects.toMatchObject({ status: 409, response: expect.objectContaining({ code: "REFUND_ALREADY_RECORDED" }) });
+    expect(tx.paymentRefund.create).not.toHaveBeenCalled();
+    expect(tx.payment.update).not.toHaveBeenCalled();
+    expect(tx.orderEvent.createMany).not.toHaveBeenCalled();
+  });
+});
+
 describe("OrdersService.allocateInventory", () => {
   beforeEach(() => {
     mockReset(prisma);
