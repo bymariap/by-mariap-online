@@ -357,35 +357,7 @@ export class OrdersService {
   async allocateInventory(id: string, actorId: string): Promise<OrderAdminDTO> {
     try {
       await this.prisma.$transaction(async (tx) => {
-        await this.orderLock.lock(tx, id);
-        const order = await tx.order.findUnique({
-          where: { id },
-          select: {
-            id: true,
-            status: true,
-            items: {
-              select: { id: true, productId: true, quantity: true },
-              orderBy: { id: "asc" },
-            },
-            payment: { select: { status: true } },
-          },
-        });
-        if (!order) throw new NotFoundException();
-        if (
-          order.status !== "payment_review" ||
-          order.payment?.status !== "approved"
-        ) {
-          throw new ConflictException({
-            code: "INVALID_ORDER_TRANSITION",
-            message: "Inventory can only be allocated to an approved payment_review order",
-          });
-        }
-
-        const items = order.items.map((item) => ({
-          orderItemId: item.id,
-          productId: item.productId,
-          quantity: item.quantity,
-        }));
+        const { order, items } = await this.readAllocatableOrder(tx, id);
         const shortages = await this.inventory.getShortages(tx, items);
         if (shortages.length > 0) throw outOfStockError(shortages);
 
@@ -427,37 +399,8 @@ export class OrdersService {
         };
         if (response.code === "OUT_OF_STOCK") {
           const shortages = await this.prisma.$transaction(async (tx) => {
-            await this.orderLock.lock(tx, id);
-            const order = await tx.order.findUnique({
-              where: { id },
-              select: {
-                id: true,
-                status: true,
-                items: {
-                  select: { id: true, productId: true, quantity: true },
-                  orderBy: { id: "asc" },
-                },
-                payment: { select: { status: true } },
-              },
-            });
-            if (!order) throw new NotFoundException();
-            if (
-              order.status !== "payment_review" ||
-              order.payment?.status !== "approved"
-            ) {
-              throw new ConflictException({
-                code: "INVALID_ORDER_TRANSITION",
-                message: "Inventory can only be allocated to an approved payment_review order",
-              });
-            }
-            return this.inventory.getShortages(
-              tx,
-              order.items.map((item) => ({
-                orderItemId: item.id,
-                productId: item.productId,
-                quantity: item.quantity,
-              })),
-            );
+            const { items } = await this.readAllocatableOrder(tx, id);
+            return this.inventory.getShortages(tx, items);
           });
           throw new ConflictException({
             code: "INVENTORY_SHORTAGE",
@@ -469,6 +412,43 @@ export class OrdersService {
       throw error;
     }
     return this.findAdminById(id);
+  }
+
+  private async readAllocatableOrder(
+    tx: Prisma.TransactionClient,
+    id: string,
+  ) {
+    await this.orderLock.lock(tx, id);
+    const order = await tx.order.findUnique({
+      where: { id },
+      select: {
+        id: true,
+        status: true,
+        items: {
+          select: { id: true, productId: true, quantity: true },
+          orderBy: { id: "asc" },
+        },
+        payment: { select: { status: true } },
+      },
+    });
+    if (!order) throw new NotFoundException();
+    if (
+      order.status !== "payment_review" ||
+      order.payment?.status !== "approved"
+    ) {
+      throw new ConflictException({
+        code: "INVALID_ORDER_TRANSITION",
+        message: "Inventory can only be allocated to an approved payment_review order",
+      });
+    }
+    return {
+      order,
+      items: order.items.map((item) => ({
+        orderItemId: item.id,
+        productId: item.productId,
+        quantity: item.quantity,
+      })),
+    };
   }
 
   async cancelAdmin(
