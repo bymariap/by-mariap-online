@@ -3,9 +3,11 @@
   "version": "0.0.0",
   "private": true,
   "scripts": {
-    "build": "nest build",
+    "build": "tsc -p ../../packages/types/tsconfig.json --declaration --emitDeclarationOnly && nest build",
     "dev": "nest start --watch",
     "start": "node dist/src/main.js",
+    "inventory:backfill:dry-run": "node dist/src/commands/backfill-order-inventory.js --dry-run",
+    "inventory:backfill": "node dist/src/commands/backfill-order-inventory.js --apply",
     "test": "jest",
     "test:e2e": "node --experimental-vm-modules node_modules/jest/bin/jest.js --config test/jest-e2e.config.ts",
     "typecheck": "tsc --noEmit",

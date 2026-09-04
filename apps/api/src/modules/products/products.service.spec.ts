@@ -68,6 +68,45 @@ describe("ProductsService", () => {
     expect(out.id).toBe("p1");
   });
 
+  it.each([{ next: 14, delta: 4 }, { next: 3, delta: -7 }])("audits absolute adjustment to $next after locking and rereading", async ({ next, delta }) => {
+    const order: string[] = [];
+    const tx = {
+      $queryRaw: jest.fn().mockImplementation(async () => { order.push("lock"); return [{ id: "p1" }]; }),
+      product: {
+        findUnique: jest.fn().mockImplementation(async () => { order.push("read"); return productRow; }),
+        update: jest.fn().mockImplementation(async ({ data }) => { order.push("update"); return { ...productRow, ...data, categories: [] }; }),
+      },
+      productCategory: { deleteMany: jest.fn() },
+      inventoryMovement: { create: jest.fn() },
+    };
+    (prisma.$transaction as any).mockImplementationOnce((fn: any) => fn(tx));
+    const result = await (svc.update as any)("p1", { stockQuantity: next, name: "Renamed", categoryIds: ["c2"] }, "server-user");
+    expect(order).toEqual(["lock", "read", "update"]);
+    expect(result).toMatchObject({ stockQuantity: next, name: "Renamed", priceCop: 50000 });
+    expect(tx.product.update).toHaveBeenCalledWith(expect.objectContaining({ data: {
+      stockQuantity: next, name: "Renamed", categories: { create: [{ categoryId: "c2" }] },
+    } }));
+    expect(tx.inventoryMovement.create).toHaveBeenCalledWith({ data: expect.objectContaining({
+      productId: "p1", orderId: null, type: "manual_adjustment", quantity: Math.abs(delta), delta,
+      actorId: "server-user", reason: "Admin product stock adjustment",
+    }) });
+  });
+
+  it("does not audit unchanged stock", async () => {
+    const tx = {
+      $queryRaw: jest.fn().mockResolvedValue([{ id: "p1" }]),
+      product: { findUnique: jest.fn().mockResolvedValue(productRow), update: jest.fn().mockResolvedValue(productRow) },
+      inventoryMovement: { create: jest.fn() },
+    };
+    (prisma.$transaction as any).mockImplementationOnce((fn: any) => fn(tx));
+    await (svc.update as any)("p1", { stockQuantity: 10 }, "server-user");
+    expect(tx.inventoryMovement.create).not.toHaveBeenCalled();
+  });
+
+  it("rejects a stock change without an authenticated actor", async () => {
+    await expect(svc.update("p1", { stockQuantity: 1 })).rejects.toThrow();
+  });
+
   it("filters public list to published only", async () => {
     (prisma.product as any).findMany.mockResolvedValueOnce([productRow]);
     await svc.findPublic({});

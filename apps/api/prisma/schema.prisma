@@ -215,6 +215,7 @@ enum InventoryMovementType {
   consume
   release
   return
+  manual_adjustment
 }
 
 model Order {
@@ -294,8 +295,8 @@ model InventoryMovement {
   id             String                @id @default(cuid())
   productId      String
   product        Product               @relation(fields: [productId], references: [id])
-  orderId        String
-  order          Order                 @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  orderId        String?
+  order          Order?                @relation(fields: [orderId], references: [id], onDelete: Cascade)
   orderItemId    String?
   orderItem      OrderItem?            @relation(fields: [orderItemId], references: [id], onDelete: SetNull)
   reservationId  String?
