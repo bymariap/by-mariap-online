@@ -23,6 +23,14 @@ export function OrderProgress({ status }: { status: OrderStatus }) {
     return <p className="rounded-md border border-border bg-muted px-3 py-2 text-sm" role="status">Esperando confirmación de Wompi para iniciar la preparación.</p>;
   }
 
+  if (status === "payment_review") {
+    return <p className="rounded-md border border-border bg-muted px-3 py-2 text-sm" role="status">El pago está aprobado; revisa y asigna el inventario antes de preparar el pedido.</p>;
+  }
+
+  if (status === "expired") {
+    return <p className="rounded-md border border-border bg-muted px-3 py-2 text-sm" role="status">La reserva de inventario venció antes de continuar el pedido.</p>;
+  }
+
   const currentIndex = stepIndex[status] ?? -1;
   return (
     <ol className="grid gap-2 sm:grid-cols-4" aria-label="Progreso del pedido">

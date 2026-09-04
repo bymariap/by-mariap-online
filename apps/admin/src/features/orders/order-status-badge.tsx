@@ -3,6 +3,8 @@ import { Badge } from "@/components/ui/badge";
 
 const labels: Record<OrderStatus, string> = {
   pending: "Esperando pago",
+  expired: "Vencido",
+  payment_review: "Pago aprobado: revisar inventario",
   paid: "Pagado",
   preparing: "En preparación",
   shipped: "Enviado",
@@ -12,6 +14,8 @@ const labels: Record<OrderStatus, string> = {
 
 const styles: Record<OrderStatus, string> = {
   pending: "bg-muted text-muted-foreground",
+  expired: "bg-muted text-muted-foreground",
+  payment_review: "bg-muted text-foreground",
   paid: "bg-primary text-primary-foreground",
   preparing: "bg-muted text-foreground",
   shipped: "bg-muted text-foreground",

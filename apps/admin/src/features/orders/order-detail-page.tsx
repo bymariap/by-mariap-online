@@ -1,10 +1,15 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useLocation, useParams } from "react-router-dom";
 import type { OrderAdminDTO, OrderStatus, PaymentStatus } from "@bymariap/types";
 import { Button } from "@/components/ui/button";
 import { formatCop } from "@/lib/utils";
 import { ordersApi } from "./api";
+import type { CancelOrderInput, RecordRefundInput } from "./api";
+import { ApiError } from "@/lib/api";
+import { hasPermission } from "@/lib/permissions";
+import { CancelOrderDialog } from "./cancel-order-dialog";
+import { RefundDialog } from "./refund-dialog";
 import { OrderProgress } from "./order-progress";
 import { OrderStatusBadge } from "./order-status-badge";
 import { useAuth } from "@/features/auth/auth-context";
@@ -21,6 +26,10 @@ const paymentLabels: Record<PaymentStatus, string> = {
   declined: "Pago rechazado",
   voided: "Pago anulado",
   error: "Error de pago",
+  expired: "Pago vencido",
+  cancelled: "Pago cancelado",
+  refund_pending: "Reembolso pendiente",
+  refunded: "Reembolsado",
 };
 
 const dateFormatter = new Intl.DateTimeFormat("es-CO", { dateStyle: "medium", timeStyle: "short", timeZone: "America/Bogota" });
@@ -76,37 +85,96 @@ function ProductsAndTotals({ order }: { order: OrderAdminDTO }) {
   return <section className="rounded-md border border-border" aria-labelledby="products-heading"><div className="border-b border-border px-4 py-3"><h2 className="font-semibold" id="products-heading">Productos</h2></div><ul className="divide-y divide-border">{order.items.map((item) => <li className="flex items-start justify-between gap-4 px-4 py-4" key={item.id}><div><p className="font-medium">{item.nameSnapshot}</p><p className="mt-1 text-sm text-muted-foreground">{item.quantity} × {formatCop(item.unitPriceSnapshot)}</p></div><p className="shrink-0 font-medium">{formatCop(item.quantity * item.unitPriceSnapshot)}</p></li>)}</ul><dl className="space-y-3 border-t border-border px-4 py-4"><SummaryRow label="Subtotal" value={formatCop(order.subtotal)} /><SummaryRow label="Envío" value={formatCop(order.shippingCost)} /><SummaryRow label="Total" value={formatCop(order.total)} strong /></dl></section>;
 }
 
+type OrderCommand =
+  | { kind: "status"; status: OrderStatus }
+  | { kind: "allocate" }
+  | { kind: "cancel"; input: CancelOrderInput }
+  | { kind: "refund"; input: RecordRefundInput };
+
+function InventoryShortages({ shortages }: { shortages: OrderAdminDTO["shortages"] }) {
+  return <section className="space-y-3 rounded-md border border-border p-4" aria-labelledby="shortages-heading">
+    <h2 className="font-semibold" id="shortages-heading">Inventario por revisar</h2>
+    <p className="text-sm text-muted-foreground">El pago está aprobado. Revisa los productos y vuelve a verificar la disponibilidad antes de continuar.</p>
+    <div className="grid gap-3 sm:grid-cols-2">
+      {shortages.map((line) => <section className="min-w-0 rounded-md border border-border p-3" aria-label={line.productName} key={line.productId}>
+        <h3 className="break-words font-medium">{line.productName}</h3>
+        <dl className="mt-2 space-y-1">
+          <SummaryRow label="Requerido" value={String(line.required)} />
+          <SummaryRow label="Disponible" value={String(line.available)} />
+          <SummaryRow label="Faltante" value={String(line.missing)} strong />
+        </dl>
+        <a className="mt-2 inline-flex min-h-11 items-center rounded-md text-sm underline underline-offset-4 focus:outline-none focus:ring-2 focus:ring-primary/30" href={`/products/${encodeURIComponent(line.productId)}`} target="_blank" rel="noreferrer" aria-label={`Ver producto ${line.productName}`}>Ver producto</a>
+      </section>)}
+    </div>
+  </section>;
+}
+
 export function OrderDetailPage() {
   const { id } = useParams();
   const location = useLocation();
   const queryClient = useQueryClient();
   const { user } = useAuth();
   const [message, setMessage] = useState<string | null>(null);
+  const [dialog, setDialog] = useState<"cancel" | "refund" | null>(null);
+  const [conflictShortages, setConflictShortages] = useState<OrderAdminDTO["shortages"] | null>(null);
+  const [hadInventoryShortage, setHadInventoryShortage] = useState(false);
+  const managementHeading = useRef<HTMLHeadingElement>(null);
+  const restoreManagementFocus = useRef(false);
   const backTo = safeBackTo(location.state);
   const detail = useQuery({ queryKey: ["order", id], queryFn: () => ordersApi.get(id!), enabled: Boolean(id), retry: false });
-  const updateStatus = useMutation({
-    mutationFn: (status: OrderStatus) => ordersApi.setStatus(id!, status),
-    onMutate: () => setMessage("Actualizando pedido…"),
-    onSuccess: async () => {
-      setMessage("Pedido actualizado.");
-      await queryClient.invalidateQueries({ queryKey: ["orders"] });
-      await queryClient.invalidateQueries({ queryKey: ["order", id], refetchType: "none" });
-      await detail.refetch();
+  const command = useMutation({
+    mutationFn: (action: OrderCommand) => {
+      switch (action.kind) {
+        case "status": return ordersApi.setStatus(id!, action.status);
+        case "allocate": return ordersApi.allocateInventory(id!);
+        case "cancel": return ordersApi.cancel(id!, action.input);
+        case "refund": return ordersApi.recordRefund(id!, action.input);
+      }
     },
-    onError: (error) => {
-      if (getStatus(error) === 409) {
+    onMutate: (action) => setMessage({ status: "Actualizando pedido…", allocate: "Verificando inventario…", cancel: "Cancelando pedido…", refund: "Registrando reembolso…" }[action.kind]),
+    onSuccess: (_, action) => {
+      setMessage({ status: "Pedido actualizado.", allocate: "Inventario verificado. Información actualizada.", cancel: "Pedido cancelado.", refund: "Reembolso registrado." }[action.kind]);
+      setDialog(null);
+      restoreManagementFocus.current = action.kind === "cancel" || action.kind === "refund";
+    },
+    onError: (error, action) => {
+      const body = error instanceof ApiError ? error.body as { code?: string; shortages?: OrderAdminDTO["shortages"] } | null : null;
+      if (action.kind === "allocate" && body?.code === "INVENTORY_SHORTAGE") {
+        setConflictShortages(body.shortages ?? []);
+        setHadInventoryShortage(true);
+        setMessage("Aún hay inventario faltante. Revisa todas las líneas y vuelve a verificar.");
+        return;
+      }
+      if (getStatus(error) === 409 || ["CANCELLATION_NOT_ALLOWED", "REFUND_NOT_PENDING", "REFUND_ALREADY_RECORDED"].includes(body?.code ?? "")) {
         setMessage("El pedido cambió mientras lo revisabas. Actualizamos la información para que revises el nuevo estado.");
-        void detail.refetch();
+        setDialog(null);
+        restoreManagementFocus.current = action.kind === "cancel" || action.kind === "refund";
         return;
       }
       if (getStatus(error) === 403) {
-        setMessage("No tienes permiso para actualizar el estado del pedido.");
+        setMessage(action.kind === "status" ? "No tienes permiso para actualizar el estado del pedido." : "No tienes permiso para realizar esta acción.");
         return;
       }
       setMessage("No pudimos actualizar el pedido. Inténtalo de nuevo.");
-      void detail.refetch();
+    },
+    // Never trust a stale mutation response or optimistically change inventory.
+    // Keep controls pending through the authoritative detail refresh on all outcomes.
+    onSettled: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["orders"] }),
+        queryClient.invalidateQueries({ queryKey: ["order", id], refetchType: "none" }),
+      ]);
+      const refreshed = await detail.refetch();
+      if (refreshed.isSuccess) setConflictShortages(null);
     },
   });
+
+  useEffect(() => {
+    if (!command.isPending && restoreManagementFocus.current) {
+      managementHeading.current?.focus();
+      restoreManagementFocus.current = false;
+    }
+  }, [command.isPending]);
 
   if (!id) return <ErrorState title="No encontramos este pedido." detail="El enlace es incorrecto." />;
   if (detail.isLoading) return <DetailLoading />;
@@ -114,8 +182,41 @@ export function OrderDetailPage() {
   if (!detail.data) return null;
 
   const order = detail.data;
-  const allowedStatus = order.allowedNextStatuses.length === 1 ? order.allowedNextStatuses[0] : undefined;
+  const nextByStatus: Partial<Record<OrderStatus, OrderStatus>> = { paid: "preparing", preparing: "shipped", shipped: "delivered" };
+  const expectedNext = nextByStatus[order.status];
+  const allowedStatus = order.allowedNextStatuses.length === 1 && order.allowedNextStatuses[0] === expectedNext ? expectedNext : undefined;
   const action = allowedStatus ? transitionActions[allowedStatus] : undefined;
-  const canManageFulfillment = Boolean(user && (user.permissions.includes("*") || user.permissions.includes("orders:write:status")));
-  return <div className="space-y-6"><Link className="inline-flex min-h-11 items-center rounded-md px-3 text-sm font-medium underline underline-offset-4 hover:bg-muted focus:outline-none focus:ring-2 focus:ring-primary/30" to={backTo}>Volver al listado</Link><header className="space-y-3 border-b border-border pb-5"><div className="flex flex-wrap items-start justify-between gap-3"><div><h1 className="text-2xl font-semibold">Pedido {order.reference}</h1><p className="mt-1 text-sm text-muted-foreground">Registrado el {dateFormatter.format(new Date(order.createdAt))}</p></div><OrderStatusBadge status={order.status} /></div><OrderProgress status={order.status} /></header><div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(280px,360px)]"><ProductsAndTotals order={order} /><aside className="space-y-4"><CustomerSummary order={order} /><DeliverySummary order={order} /><PaymentSummary order={order} /></aside></div><section className="rounded-md border border-border p-4" aria-labelledby="fulfillment-heading"><div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="font-semibold" id="fulfillment-heading">Gestión de entrega</h2><p className="mt-1 text-sm text-muted-foreground">Las acciones disponibles dependen del estado actual confirmado por el sistema.</p></div>{canManageFulfillment && action && allowedStatus && <Button disabled={updateStatus.isPending} onClick={() => updateStatus.mutate(allowedStatus)}>{action.label}</Button>}</div>{message && <p className="mt-3 text-sm" role="status" aria-live="polite">{message}</p>}</section></div>;
+  const permissions = user?.permissions ?? [];
+  const canManageFulfillment = hasPermission(permissions, "orders:write:status");
+  const canCancel = ["pending", "payment_review", "paid", "preparing"].includes(order.status) && hasPermission(permissions, "orders:write:cancel");
+  const canRefund = order.status === "cancelled" && order.payment?.status === "refund_pending" && hasPermission(permissions, "orders:write:refund");
+  const showCancelDialog = dialog === "cancel" && canCancel;
+  const showRefundDialog = dialog === "refund" && canRefund;
+  const disabled = command.isPending || detail.isFetching;
+  return <div className="space-y-6">
+    <Link className="inline-flex min-h-11 items-center rounded-md px-3 text-sm font-medium underline underline-offset-4 hover:bg-muted focus:outline-none focus:ring-2 focus:ring-primary/30" to={backTo}>Volver al listado</Link>
+    <header className="space-y-3 border-b border-border pb-5">
+      <div className="flex flex-wrap items-start justify-between gap-3"><div><h1 className="text-2xl font-semibold">Pedido {order.reference}</h1><p className="mt-1 text-sm text-muted-foreground">Registrado el {dateFormatter.format(new Date(order.createdAt))}</p></div><OrderStatusBadge status={order.status} /></div>
+      <OrderProgress status={order.status} />
+    </header>
+    {order.status === "payment_review" && <InventoryShortages shortages={conflictShortages ?? order.shortages} />}
+    <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(280px,360px)]">
+      <ProductsAndTotals order={order} />
+      <aside className="space-y-4"><CustomerSummary order={order} /><DeliverySummary order={order} /><PaymentSummary order={order} /></aside>
+    </div>
+    <section className="rounded-md border border-border p-4" aria-labelledby="fulfillment-heading">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div><h2 ref={managementHeading} tabIndex={-1} className="rounded-sm font-semibold focus:outline-none focus:ring-2 focus:ring-primary/30" id="fulfillment-heading">Gestión de entrega</h2><p className="mt-1 text-sm text-muted-foreground">Las acciones disponibles dependen del estado actual confirmado por el sistema.</p></div>
+        <div className="flex flex-wrap gap-2">
+          {canManageFulfillment && action && allowedStatus && <Button className="min-h-11" disabled={disabled} onClick={() => command.mutate({ kind: "status", status: allowedStatus })}>{action.label}</Button>}
+          {canManageFulfillment && order.status === "payment_review" && <Button className="min-h-11" disabled={disabled} onClick={() => command.mutate({ kind: "allocate" })}>{hadInventoryShortage ? "Volver a verificar y continuar" : "Asignar inventario y continuar"}</Button>}
+          {canCancel && <Button className="min-h-11" variant="outline" disabled={disabled} onClick={() => { setMessage(null); setDialog("cancel"); }}>Cancelar pedido</Button>}
+          {canRefund && <Button className="min-h-11" disabled={disabled} onClick={() => { setMessage(null); setDialog("refund"); }}>Registrar reembolso</Button>}
+        </div>
+      </div>
+      {!showCancelDialog && !showRefundDialog && message && <p className="mt-3 text-sm" role="status" aria-live="polite">{message}</p>}
+    </section>
+    {showCancelDialog && <CancelOrderDialog open onOpenChange={(open) => { if (!open) setDialog(null); }} isSubmitting={disabled} message={message} onSubmit={(input) => command.mutate({ kind: "cancel", input })} />}
+    {showRefundDialog && <RefundDialog open onOpenChange={(open) => { if (!open) setDialog(null); }} isSubmitting={disabled} message={message} onSubmit={(input) => command.mutate({ kind: "refund", input })} />}
+  </div>;
 }

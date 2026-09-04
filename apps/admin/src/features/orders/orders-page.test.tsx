@@ -174,8 +174,27 @@ describe("OrdersPage", () => {
     expect(await screen.findAllByText("Pago no disponible")).toHaveLength(2);
   });
 
+  it.each(["expired", "payment_review"] as const)("restaura y envía el filtro nuevo %s", async (status) => {
+    const user = userEvent.setup();
+    renderPage(`/pedidos?status=${status}`);
+    await screen.findAllByText("María Pérez");
+    expect(screen.getByLabelText("Estado del pedido")).toHaveValue(status);
+    await user.click(screen.getByRole("button", { name: "Aplicar filtros" }));
+    expect(list).toHaveBeenLastCalledWith({ status, page: 1, pageSize: 20 });
+  });
+
+  it.each([
+    ["refund_pending", "Reembolso pendiente"], ["refunded", "Reembolsado"],
+  ] as const)("muestra %s en tabla y tarjeta", async (status, label) => {
+    list.mockResolvedValueOnce({ ...page, items: [{ ...page.items[0], payment: { ...page.items[0].payment!, status } }] });
+    renderPage();
+    expect(await screen.findAllByText(label)).toHaveLength(2);
+  });
+
   it.each([
     ["pending", "Esperando pago"],
+    ["expired", "Vencido"],
+    ["payment_review", "Pago aprobado: revisar inventario"],
     ["paid", "Pagado"],
     ["preparing", "En preparación"],
     ["shipped", "Enviado"],

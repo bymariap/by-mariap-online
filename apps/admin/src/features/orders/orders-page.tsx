@@ -15,6 +15,8 @@ const pageSize = 20;
 const statusOptions: Array<{ value: OrderStatus | ""; label: string }> = [
   { value: "", label: "Todos los estados" },
   { value: "pending", label: "Esperando pago" },
+  { value: "payment_review", label: "Pago aprobado: revisar inventario" },
+  { value: "expired", label: "Vencido" },
   { value: "paid", label: "Pagado" },
   { value: "preparing", label: "En preparación" },
   { value: "shipped", label: "Enviado" },
@@ -28,6 +30,10 @@ const paymentLabels: Record<PaymentStatus, string> = {
   declined: "Pago rechazado",
   voided: "Pago anulado",
   error: "Error de pago",
+  expired: "Pago vencido",
+  cancelled: "Pago cancelado",
+  refund_pending: "Reembolso pendiente",
+  refunded: "Reembolsado",
 };
 
 const dateFormatter = new Intl.DateTimeFormat("es-CO", {
