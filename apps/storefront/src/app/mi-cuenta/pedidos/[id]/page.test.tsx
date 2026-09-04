@@ -72,4 +72,18 @@ describe("OrderDetailPage", () => {
     await user.click(await screen.findByRole("button", { name: /reintentar/i }));
     expect(await screen.findByRole("heading", { name: "ORDER-123" })).toBeInTheDocument();
   });
+
+  it.each([
+    ["expired", "expired", "Orden vencida", "Pago vencido"],
+    ["payment_review", "approved", "Pedido en revisión", "Pago recibido"],
+    ["cancelled", "refund_pending", "Cancelado", "Reembolso en proceso"],
+    ["cancelled", "refunded", "Cancelado", "Reembolso registrado"],
+  ])("separa estado de pedido %s del pago %s", async (status, paymentStatus, orderLabel, paymentLabel) => {
+    apiGet.mockResolvedValue({ ...order, status, payment: { provider: "wompi", status: paymentStatus, providerTxId: "tx-1", amount: 92000, currency: "COP", updatedAt: order.updatedAt }, reservation: null });
+    renderPage();
+    expect(await screen.findByText(orderLabel)).toBeInTheDocument();
+    expect(screen.getByText(paymentLabel)).toBeInTheDocument();
+    expect(screen.queryByText(/pago no completado/i)).not.toBeInTheDocument();
+    expect(apiGet).toHaveBeenCalledWith("/me/orders/order-1");
+  });
 });

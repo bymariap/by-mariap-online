@@ -3,6 +3,7 @@ import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import ConfirmationPage from "./page";
+import type { OrderDTO, PaymentStatus } from "@bymariap/types";
 
 const { apiGet, ApiError } = vi.hoisted(() => ({
   apiGet: vi.fn(),
@@ -24,7 +25,7 @@ vi.mock("@/lib/api/client", () => ({
   ApiError,
 }));
 
-const pendingOrder = {
+const pendingOrder: OrderDTO = {
   id: "order-1",
   reference: "ORDER-123",
   status: "pending" as const,
@@ -39,7 +40,13 @@ const pendingOrder = {
   items: [{ id: "item-1", productId: "product-1", nameSnapshot: "Producto privado", quantity: 1, unitPriceSnapshot: 80000 }],
   createdAt: "2026-08-24T00:00:00.000Z",
   updatedAt: "2026-08-24T00:00:00.000Z",
+  payment: null,
+  reservation: null,
 };
+
+function payment(status: PaymentStatus): NonNullable<OrderDTO["payment"]> {
+  return { provider: "wompi", status, providerTxId: "tx-1", amount: 92000, currency: "COP", updatedAt: pendingOrder.updatedAt };
+}
 
 function renderPage() {
   const queryClient = new QueryClient({
@@ -118,5 +125,35 @@ describe("ConfirmationPage", () => {
 
     await user.click(await screen.findByRole("button", { name: /reintentar/i }));
     expect(await screen.findByText("Procesando tu pago…")).toBeInTheDocument();
+  });
+
+  it.each([
+    { status: "expired", paymentStatus: "expired", heading: "Orden vencida" },
+    { status: "payment_review", paymentStatus: "approved", heading: "Pago recibido, pedido en revisión" },
+    { status: "cancelled", paymentStatus: "refund_pending", heading: "Orden cancelada; reembolso en proceso" },
+    { status: "cancelled", paymentStatus: "refunded", heading: "Reembolso registrado" },
+    ...(["paid", "preparing", "shipped", "delivered"] as const).map((status) => ({ status, paymentStatus: "approved" as const, heading: "¡Gracias por tu compra!" })),
+  ] as const)("distingue $status + $paymentStatus y detiene polling después de pending", async ({ status, paymentStatus, heading }) => {
+    vi.useFakeTimers();
+    apiGet.mockResolvedValueOnce(pendingOrder).mockResolvedValue({ ...pendingOrder, status, payment: payment(paymentStatus) });
+    renderPage();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(screen.getByRole("heading", { name: "Procesando tu pago…" })).toBeInTheDocument();
+    await act(async () => { await vi.advanceTimersByTimeAsync(3001); });
+    expect(screen.getByRole("heading", { name: heading })).toBeInTheDocument();
+    expect(screen.queryByText("Pago no completado")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("cancelled-payment-icon")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /reintentar.*pago/i })).not.toBeInTheDocument();
+    expect(screen.queryByText(/se actualiza automáticamente/)).not.toBeInTheDocument();
+    await act(async () => { await vi.advanceTimersByTimeAsync(9000); });
+    expect(apiGet).toHaveBeenCalledTimes(2);
+  });
+
+  it("muestra el plazo de reserva del backend sin asumir que el pago fue recibido", async () => {
+    apiGet.mockResolvedValue({ ...pendingOrder, payment: payment("pending"), reservation: { status: "active", expiresAt: "2026-09-04T18:30:00.000Z" } });
+    renderPage();
+    expect(await screen.findByText(/Reserva vigente hasta/)).toBeInTheDocument();
+    expect(screen.getByText(/Reserva vigente hasta/).querySelector("time")).toHaveAttribute("dateTime", "2026-09-04T18:30:00.000Z");
+    expect(screen.queryByTestId("successful-payment-icon")).not.toBeInTheDocument();
   });
 });
