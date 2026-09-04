@@ -331,7 +331,17 @@ export class OrdersService {
       },
     });
     if (!order) throw new NotFoundException();
-    return this.shapeAdminDetail(order);
+    const shortages = order.status === "payment_review"
+      ? await this.inventory.getShortages(
+          this.prisma as unknown as Prisma.TransactionClient,
+          order.items.map((item) => ({
+            orderItemId: item.id,
+            productId: item.productId,
+            quantity: item.quantity,
+          })),
+        )
+      : [];
+    return this.shapeAdminDetail(order, shortages);
   }
 
   async updateStatus(id: string, next: OrderStatus) {
@@ -666,7 +676,10 @@ export class OrdersService {
     };
   }
 
-  private shapeAdminDetail(order: any): OrderAdminDTO {
+  private shapeAdminDetail(
+    order: any,
+    shortages: OrderAdminDTO["shortages"] = [],
+  ): OrderAdminDTO {
     return {
       id: order.id,
       reference: order.reference,
@@ -692,7 +705,7 @@ export class OrdersService {
       payment: this.shapeAdminPayment(order.payment),
       reservation: this.shapeReservation(order.reservations?.[0]),
       cancellation: this.shapeCancellation(order),
-      shortages: [],
+      shortages,
       refund: this.shapeRefund(order.payment?.refund),
       allowedNextStatuses: ADMIN_TRANSITIONS[order.status as OrderStatus],
     };

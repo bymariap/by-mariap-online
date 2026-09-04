@@ -813,6 +813,7 @@ describe("OrdersService.listAdmin", () => {
 describe("OrdersService.findAdminById", () => {
   beforeEach(() => {
     mockReset(prisma);
+    mockReset(inventory);
   });
 
   it("returns registered customer, safe detail data, and its next fulfillment status", async () => {
@@ -889,6 +890,27 @@ describe("OrdersService.findAdminById", () => {
     expect(out).not.toHaveProperty("guestAccessTokenHash");
     expect(out.payment).not.toHaveProperty("rawPayload");
     expect(out.refund).not.toHaveProperty("rawPayload");
+  });
+
+  it("returns every current inventory shortage for a payment review order", async () => {
+    (prisma.order as any).findUnique.mockResolvedValueOnce({
+      ...adminOrder,
+      status: "payment_review",
+    });
+    (inventory.getShortages as jest.Mock).mockResolvedValueOnce([
+      { productId: "p1", productName: "Crema", required: 3, available: 1, missing: 2 },
+      { productId: "p2", productName: "Serum", required: 2, available: 0, missing: 2 },
+    ]);
+
+    const out = await svc.findAdminById("o1");
+
+    expect(out.shortages).toEqual([
+      { productId: "p1", productName: "Crema", required: 3, available: 1, missing: 2 },
+      { productId: "p2", productName: "Serum", required: 2, available: 0, missing: 2 },
+    ]);
+    expect(inventory.getShortages).toHaveBeenCalledWith(prisma, [
+      { orderItemId: "oi1", productId: "p1", quantity: 1 },
+    ]);
   });
 
   it.each(["released", "returned"])(
