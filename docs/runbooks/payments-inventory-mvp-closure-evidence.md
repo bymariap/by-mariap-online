@@ -25,15 +25,40 @@ maintenance window, and rollback plan.
 | `65e1f72` | Expose safe admin contracts and centralized permission matching. |
 | `f72175f` | Add responsive admin order, shortage, cancellation, and refund interactions. |
 | `e432248` | Explain expiration, review, and refund states in the storefront. |
-| Task 14 closure commit | Add operational queue metrics, end-to-end assertions, and this closure record. |
+| `0cb7b7c` | Add operational queue metrics, end-to-end assertions, and this closure record. |
 
 ## Automated verification
 
+### Literal commands from the implementation brief
+
+The ten commands below were run literally from the worktree root on 2026-09-05.
+They validate the canonical package scripts and normal module resolution; they
+are not aliases for the isolated commands in the following section.
+
+| # | Literal command | Literal result |
+| ---: | --- | --- |
+| 1 | `pnpm --filter @bymariap/api test -- --runInBand` | **BLOCKED**, shell exit 1 before Jest: `ERROR Unknown option: 'runInBand'` and `For help, run: pnpm help test`. This pnpm 9 wrapper consumes the argument instead of forwarding it. |
+| 2 | `pnpm --filter @bymariap/api test:e2e -- --runInBand` | **BLOCKED**, shell exit 1: 7 suites failed to compile, 0 tests ran. Exact representative errors: `Type '"manual_adjustment"' is not assignable to type 'InventoryMovementType'`, `Type 'null' is not assignable to type 'string | undefined'` for `orderId`, and `Module '"@bymariap/types"' has no exported member 'InventoryShortageLineDTO'`. The canonical resolution reached the original checkout's stale generated Prisma/types through dependency junctions. |
+| 3 | `pnpm --filter @bymariap/api typecheck` | **BLOCKED**, shell exit 1 (`tsc` exit 2): stale `@bymariap/types` lacked the new inventory/order/refund contracts and the stale Prisma client lacked `manual_adjustment`/nullable `orderId`. |
+| 4 | `pnpm --filter @bymariap/api build` | **BLOCKED**, shell exit 1: shared declarations emitted, then Nest compilation reported 2 stale-Prisma errors at `products.service.ts:121` (`orderId: null` and `manual_adjustment`). |
+| 5 | `pnpm --filter @bymariap/admin test` | **PASS**, exit 0: 12 files, 156 tests. |
+| 6 | `pnpm --filter @bymariap/admin typecheck` | **BLOCKED**, shell exit 1 (`tsc` exit 2): canonical `@bymariap/types` resolution did not contain `expired`, `payment_review`, reservation, shortage, or refund fields. |
+| 7 | `pnpm --filter @bymariap/admin build` | **BLOCKED**, shell exit 1 (`tsc` exit 2): the same stale shared-contract errors stopped `tsc --noEmit && vite build` before Vite. |
+| 8 | `pnpm --filter @bymariap/storefront test` | **PASS**, exit 0: 7 files, 53 tests. |
+| 9 | `pnpm --filter @bymariap/storefront typecheck` | **BLOCKED**, shell exit 1 (`tsc` exit 2): canonical shared contracts lacked payment/reservation fields and the new order/payment states. |
+| 10 | `pnpm --filter @bymariap/storefront build` | **BLOCKED**, shell exit 1. After one `socket hang up` retry it compiled successfully, then Next type validation failed at `checkout/confirmacion/page.tsx:93`: `OrderStatus` and `"expired"` had no overlap because it resolved the stale shared contract. |
+
+Therefore the literal canonical matrix is **2 PASS / 8 BLOCKED**. The blockers
+are recorded rather than converted into canonical passes. No shared generated
+Prisma client or dependency junction was overwritten to make them green.
+
+### Isolated product verification
+
 Windows worktree dependency junctions resolve shared TypeScript and Prisma
-artifacts from another checkout. Verification therefore used direct Node
-binaries, an isolated generated Prisma client, local TypeScript path mappings,
-and serialized web-test workers. No shared Prisma client was generated or
-overwritten.
+artifacts from another checkout. Product verification used direct Node binaries,
+an isolated generated Prisma client, local TypeScript path mappings, and
+serialized web-test workers. These are equivalent isolated gates, not claims
+that the canonical commands above succeeded.
 
 | Gate | Exact effective command | Result |
 | --- | --- | --- |
@@ -152,7 +177,7 @@ the rehearsal only; production remains untouched and unauthorized.
 | 9 | Cancelling paid/preparing creates `refund_pending` and returns once. | Browser/DB `T14-PAID` verification plus E2E coverage. | PASS |
 | 10 | Refund needs reference, actor, and date. | UI validation and persisted `TASK14-REFUND-BROWSER` record; duplicate-refund E2E. | PASS |
 | 11 | API and admin share broad/specific/`*` permission semantics. | Full API/admin suites and browser action visibility. | PASS |
-| 12 | All tests, typechecks, and builds succeed. | Complete gate matrix above. | PASS |
+| 12 | All tests, typechecks, and builds succeed. | Every isolated product gate passed; literal canonical parity is separately 2 PASS / 8 BLOCKED by stale shared junction artifacts and pnpm argument forwarding, with exact errors above. | PASS in isolated verification; canonical parity BLOCKED |
 
 ## Invariant and exposure audit
 
@@ -163,11 +188,48 @@ increments/decrements are confined to `OrderInventoryService`; authenticated
 manual adjustment remains in `ProductsService` and writes a
 `manual_adjustment` movement with actor and reason. `git diff --check` passed.
 
-The original checkout's unrelated storefront visual edits and `graphify-out`
-were excluded from this branch and left untouched. Temporary changes to three
-R2-dependent E2E files, `apps/storefront/next.config.mjs`, and the local fake
-Wompi were restored or kept ignored; synthetic credentials, generated client,
-database fixtures, logs, and build mappings are not release contents.
+### Original-checkout changes preserved outside Task 14
+
+The original checkout remained on `main` at `ec997659955cb4d3ac84e00277fb66365c15deef`.
+The following tracked working-tree modifications were enumerated there after the
+canonical runs and were not staged or included in Task 14 commits:
+
+- `README.md`
+- `apps/api/.env.example`
+- `apps/api/src/modules/payments/payments.controller.ts`
+- `apps/api/src/modules/payments/payments.service.spec.ts`
+- `apps/api/src/modules/payments/payments.service.ts`
+- `apps/api/test/orders-admin.e2e-spec.ts`
+- `apps/api/test/wompi-webhook.e2e-spec.ts`
+- `apps/storefront/.env.example`
+- `apps/storefront/next.config.mjs`
+- `apps/storefront/src/app/checkout/confirmacion/page.test.tsx`
+- `apps/storefront/src/app/checkout/confirmacion/page.tsx`
+- `apps/storefront/src/app/checkout/page.test.tsx`
+- `apps/storefront/src/app/checkout/page.tsx`
+- `apps/storefront/src/app/page.tsx`
+- `apps/storefront/src/app/productos/[slug]/page.tsx`
+- `apps/storefront/src/app/servicios/[slug]/page.tsx`
+- `apps/storefront/src/app/servicios/page.tsx`
+- `apps/storefront/src/components/footer.tsx`
+- `apps/storefront/src/lib/wompi.ts`
+
+Relevant untracked original-checkout paths, likewise excluded, were:
+
+- `.pnpm-store/v11/index.db`
+- `.pnpm-store/v11/index.db-shm`
+- `.pnpm-store/v11/index.db-wal`
+- `.pnpm-store/v11/projects/92303fcf9fbc5567e5bb5cc213169f26/**`
+- `apps/storefront/src/lib/wompi.test.ts`
+- `apps/storefront/src/test/next-config.test.ts`
+- `graphify-out/**`
+
+The reviewed Wompi baseline was copied into the feature branch earlier under
+`c4a5a3b`, but these original dirty working copies were not reset, overwritten,
+staged, or committed. Temporary Task 14 changes to three R2-dependent E2E files
+and `apps/storefront/next.config.mjs` were restored exactly. Local fake Wompi,
+synthetic credentials, generated client, database fixtures, logs, build mappings,
+and cutover assets remain ignored and are not release contents.
 
 ## Operational concerns retained
 
