@@ -14,6 +14,7 @@ import {
   WompiTransaction,
 } from "../src/modules/payments/wompi.client";
 import { startTestDb } from "./helpers/db";
+import { PrismaService } from "../src/prisma/prisma.service";
 
 describe("Order admin authorization and state ownership E2E", () => {
   let app: INestApplication;
@@ -210,8 +211,19 @@ describe("Order admin authorization and state ownership E2E", () => {
     expect(await prisma.inventoryMovement.count({ where: { orderId: order.id } })).toBe(0);
     expect(await prisma.orderEvent.count({ where: { orderId: order.id } })).toBe(0);
 
-    await prisma.product.update({ where: { id: products[0].id }, data: { stockQuantity: 3 } });
-    await prisma.product.update({ where: { id: products[1].id }, data: { stockQuantity: 4 } });
+    // The normal product editor API, including products:write and audit actor,
+    // must integrate with review allocation; a direct Prisma restock misses it.
+    await writer.patch(`/admin/products/${products[0].id}`).send({ stockQuantity: 3 }).expect(403);
+    const editor = request.agent(app.getHttpServer());
+    await login(editor, wildcardEmail);
+    await editor.patch(`/admin/products/${products[0].id}`).send({ stockQuantity: 3 }).expect(200);
+    await editor.patch(`/admin/products/${products[1].id}`).send({ stockQuantity: 4 }).expect(200);
+    const actor = await prisma.user.findUniqueOrThrow({ where: { email: wildcardEmail } });
+    expect(await prisma.inventoryMovement.findMany({ where: { productId: { in: products.map(p => p.id) }, type: "manual_adjustment" }, orderBy: { delta: "asc" } }))
+      .toEqual([
+        expect.objectContaining({ orderId: null, delta: 2, actorId: actor.id }),
+        expect.objectContaining({ orderId: null, delta: 4, actorId: actor.id }),
+      ]);
     const allocated = await writer.post(path).expect(201);
     expect(allocated.body).toMatchObject({ status: "paid", payment: { status: "approved" } });
     expect(await Promise.all(products.map((product) => prisma.product.findUniqueOrThrow({ where: { id: product.id } }))))
@@ -522,6 +534,27 @@ describe("Order admin authorization and state ownership E2E", () => {
     expect(responses.map((response) => response.status).sort()).toEqual([201, 409]);
     expect(await prisma.paymentRefund.count({ where: { payment: { orderId: order.id } } })).toBe(1);
     expect(await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } })).toMatchObject({ status: "refunded" });
+  });
+
+  it("rejects stale fulfillment after cancellation commits first without undoing its return", async () => {
+    const order = await createOrder("preparing");
+    const actor = await prisma.user.findUniqueOrThrow({ where: { email: cancellerEmail } });
+    const orders = app.get(OrdersService);
+    const database = app.get(PrismaService);
+    const original = database.order.findUnique.bind(database.order);
+    const staleRead = jest.spyOn(database.order as any, "findUnique").mockImplementationOnce(async (args: any) => {
+      const stale = await original(args);
+      await orders.cancelAdmin(order.id, { reasonCode: "customer_request" }, actor.id);
+      return stale;
+    });
+    try {
+      await expect(orders.updateStatus(order.id, "shipped")).rejects.toMatchObject({ status: 409 });
+    } finally { staleRead.mockRestore(); }
+    expect(await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).toMatchObject({ status: "cancelled", cancellationSource: "admin" });
+    expect(await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } })).toMatchObject({ status: "refund_pending" });
+    expect(await prisma.product.findUniqueOrThrow({ where: { id: order.items[0].productId } })).toMatchObject({ stockQuantity: 3 });
+    expect(await prisma.inventoryMovement.findMany({ where: { orderId: order.id, delta: { gt: 0 } } }))
+      .toEqual([expect.objectContaining({ type: "return", delta: 2 })]);
   });
 
   it("rolls back cancellation when fulfillment ships the order after the locked reread", async () => {

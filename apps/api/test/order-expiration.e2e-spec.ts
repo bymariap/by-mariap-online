@@ -9,6 +9,7 @@ import { PaymentsService } from "../src/modules/payments/payments.service";
 import { WompiClient } from "../src/modules/payments/wompi.client";
 import { computeEventSignature } from "../src/modules/payments/wompi.crypto";
 import { startTestDb } from "./helpers/db";
+import { OrderOperationsMetricsService } from "../src/modules/orders/order-operations-metrics.service";
 
 describe("Order expiration PostgreSQL", () => {
   let prisma: PrismaService;
@@ -311,6 +312,24 @@ describe("Order expiration PostgreSQL", () => {
     expect(await expiration.expireBatch(now)).toEqual({ claimed: 2, expired: 0, released: 0, skipped: 2 });
     expect(await prisma.inventoryMovement.count({ where: { type: "release" } })).toBe(0);
     expect(await prisma.product.count({ where: { stockQuantity: 0 } })).toBe(2);
+  });
+
+  it("queries real queue counts and ages, excluding processed reservations after a batch", async () => {
+    await fixture(new Date(now.getTime() + 60000));
+    await fixture(now);
+    const review = await fixture();
+    const refund = await fixture();
+    await prisma.$transaction(async (tx) => {
+      for (const entry of [review, refund]) await inventory.releaseActive(tx, entry.order.id, "test-release", `metric-${entry.order.id}`);
+      await tx.order.update({ where: { id: review.order.id }, data: { status: "payment_review", updatedAt: new Date("2026-09-01T10:30:00Z") } });
+      await tx.payment.update({ where: { orderId: review.order.id }, data: { status: "approved" } });
+      await tx.order.update({ where: { id: refund.order.id }, data: { status: "cancelled", cancellationSource: "admin" } });
+      await tx.payment.update({ where: { orderId: refund.order.id }, data: { status: "refund_pending", updatedAt: new Date("2026-09-01T11:45:00Z") } });
+    });
+    const metrics = new OrderOperationsMetricsService(prisma);
+    expect(await metrics.snapshot(now)).toEqual({ activeReservations: 2, overdueReservations: 1, paymentReviewOrders: 1, refundPendingPayments: 1, maxPaymentReviewAgeMinutes: 90, maxRefundPendingAgeMinutes: 15 });
+    await expiration.expireBatch(now);
+    expect(await metrics.snapshot(now)).toMatchObject({ activeReservations: 1, overdueReservations: 0, paymentReviewOrders: 1, refundPendingPayments: 1 });
   });
 
   it("rolls back stock, payment, order and events together on failure and allows retry", async () => {
