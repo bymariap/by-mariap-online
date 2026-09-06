@@ -848,8 +848,10 @@ describe("OrdersService.findAdminById", () => {
     (prisma.order as any).findUnique.mockResolvedValueOnce({
       ...adminOrder,
       cancellationSource: "provider",
-      cancellationReason: "Payment was cancelled",
+      cancellationReasonCode: "payment_declined",
+      cancellationNote: null,
       cancelledAt: new Date("2026-09-01T12:01:00.000Z"),
+      cancelledByUserId: null,
       reservations: [
         {
           status: "active",
@@ -862,8 +864,8 @@ describe("OrdersService.findAdminById", () => {
         refund: {
           reference: "refund-1",
           note: "Customer request",
-          actorId: "admin-1",
-          createdAt: new Date("2026-09-01T12:02:00.000Z"),
+          recordedByUserId: "admin-1",
+          recordedAt: new Date("2026-09-01T12:02:00.000Z"),
           rawPayload: { secret: "must-not-leak" },
         },
       },
@@ -877,15 +879,17 @@ describe("OrdersService.findAdminById", () => {
     });
     expect(out.cancellation).toEqual({
       source: "provider",
-      reason: "Payment was cancelled",
+      reasonCode: "payment_declined",
+      note: null,
       cancelledAt: "2026-09-01T12:01:00.000Z",
+      cancelledByUserId: null,
     });
     expect(out.shortages).toEqual([]);
     expect(out.refund).toEqual({
       reference: "refund-1",
       note: "Customer request",
-      actorId: "admin-1",
-      createdAt: "2026-09-01T12:02:00.000Z",
+      recordedByUserId: "admin-1",
+      recordedAt: "2026-09-01T12:02:00.000Z",
     });
     expect(out).not.toHaveProperty("guestAccessTokenHash");
     expect(out.payment).not.toHaveProperty("rawPayload");
@@ -1306,8 +1310,10 @@ describe("OrdersService.cancelAdmin", () => {
       ...adminOrder,
       status: "cancelled",
       cancellationSource: "admin",
-      cancellationReason: "customer_request",
+      cancellationReasonCode: "customer_request",
+      cancellationNote: null,
       cancelledAt: new Date("2026-09-01T12:00:00.000Z"),
+      cancelledByUserId: "admin-1",
     });
     return tx;
   }
@@ -1371,8 +1377,9 @@ describe("OrdersService.cancelAdmin", () => {
         data: {
           status: "cancelled",
           cancellationSource: "admin",
-          cancellationReason: "stock_issue",
-          cancelledById: "admin-1",
+          cancellationReasonCode: "stock_issue",
+          cancellationNote: "Damaged lot",
+          cancelledByUserId: "admin-1",
           cancelledAt: expect.any(Date),
         },
       });
@@ -1482,8 +1489,8 @@ describe("OrdersService.recordRefund", () => {
         paymentId: "pay-1",
         reference: "BANK-42",
         note: "Refund completed",
-        actorId: "admin-1",
-        createdAt: new Date("2026-09-03T12:00:00.000Z"),
+        recordedByUserId: "admin-1",
+        recordedAt: new Date("2026-09-03T12:00:00.000Z"),
       },
     });
     expect(tx.payment.update).toHaveBeenCalledWith({

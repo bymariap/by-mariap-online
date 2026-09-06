@@ -157,13 +157,14 @@ export class PaymentsService {
           order.status === "pending" &&
           !SETTLED_PAYMENT_STATUSES.includes(order.payment?.status as PaymentStatus)
         ) {
-          const reason = `Payment ${wompiStatus.toLowerCase()}`;
+          const reason = REJECTED_WOMPI_CANCELLATION_REASON[wompiStatus];
           const cancelled = await db.order.updateMany({
             where: { id: order.id, status: "pending" },
             data: {
               status: "cancelled",
               cancellationSource: "provider",
-              cancellationReason: reason,
+              cancellationReasonCode: reason,
+              cancellationNote: null,
               cancelledAt: new Date(),
             },
           });
@@ -289,6 +290,12 @@ const REJECTED_WOMPI_PAYMENT_STATUS = {
   VOIDED: "voided",
   ERROR: "error",
 } as const satisfies Record<string, PaymentStatus>;
+
+const REJECTED_WOMPI_CANCELLATION_REASON = {
+  DECLINED: "payment_declined",
+  VOIDED: "payment_voided",
+  ERROR: "payment_error",
+} as const satisfies Record<keyof typeof REJECTED_WOMPI_PAYMENT_STATUS, string>;
 
 function isRejectedWompiStatus(
   status: string,

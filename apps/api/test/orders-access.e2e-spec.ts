@@ -200,7 +200,7 @@ describe("Order buyer access E2E", () => {
     ).toBe(1);
     expect(
       await prisma.inventoryMovement.count({
-        where: { productId: product.id, type: "reserve" },
+        where: { productId: product.id, type: "reservation_created" },
       }),
     ).toBe(1);
   });
@@ -250,7 +250,7 @@ describe("Order buyer access E2E", () => {
     ).toBe(1);
     expect(
       await prisma.inventoryMovement.count({
-        where: { productId: product.id, type: "reserve" },
+        where: { productId: product.id, type: "reservation_created" },
       }),
     ).toBe(1);
   });

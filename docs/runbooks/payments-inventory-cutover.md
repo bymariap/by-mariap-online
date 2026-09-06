@@ -32,11 +32,26 @@ pnpm build
 ```
 
 Verificar que todas las migraciones están aplicadas, incluida
-`20260903000000_manual_inventory_adjustments`, y que existe
-`dist/src/commands/backfill-order-inventory.js`. Esta migración añade
-`manual_adjustment` y permite `orderId = NULL`; conserva los datos y la FK para
-órdenes no nulas. Generar el cliente con este esquema en el artefacto aislado de
-release, nunca sobrescribir una instalación compartida en uso.
+`20260905000000_align_payment_inventory_audit_schema`, y que existe
+`dist/src/commands/backfill-order-inventory.js`. Las migraciones 6-8 añaden
+reservas/movimientos/pagos auditados, `manual_adjustment`, `orderId = NULL` para
+ajustes manuales, y la auditoría directa requerida por el release:
+`Order.cancellationReasonCode`, `Order.cancellationNote`,
+`Order.cancelledByUserId`, timestamps/reason de `InventoryReservation`,
+movimientos `reservation_created`, `reservation_consumed`,
+`reservation_released`, `reservation_returned`, y
+`PaymentRefund.recordedByUserId`/`recordedAt`. Generar el cliente con este
+esquema en el artefacto aislado de release, nunca sobrescribir una instalación
+compartida en uso.
+
+La migración 8 renombra columnas y valores enum conservando las filas existentes;
+no recalcula ni modifica stock. Recupera nota/motivo/actor de cancelación desde
+Order y su último evento de cancelación. Para reservas, prioriza los eventos de
+transición; si falta el evento, usa el movimiento correspondiente y finalmente
+updatedAt como aproximación documentada. Un timestamp recuperado por fallback no
+prueba la hora exacta del pago original. Conserva recordedAt del reembolso sin
+reemplazarlo por la fecha de despliegue. No ejecutar la aplicación anterior tras
+esta migración: sus nombres de columnas y enum ya no son compatibles.
 
 El comando instancia sólo Prisma, OrderLockService y OrderInventoryService. No
 usa AppModule, Nest bootstrap ni ScheduleModule; no arranca expiraciones.
@@ -66,6 +81,11 @@ es una consulta read-only: necesita permisos de escritura y ventana exclusiva.
 | cancelled | Sólo marcador de clasificación; no inventar reserva ni movimiento |
 | Con cualquier reserva o marcador `backfill-inventory:v1:<id>` | skipped; ninguna mutación |
 | Otros estados sin evidencia de migración | unknown; exit 1 y rollback de todo el lote |
+
+En una reserva histórica creada por este comando, consumedAt registra la hora
+explícita de clasificación del corte; no pretende reconstruir la fecha original
+de fulfillment. El evento inventory.backfilled conserva historical y cutoverAt.
+La segunda ejecución conserva estos timestamps y toda la evidencia sin cambios.
 
 También bloquean el lote cantidades inválidas o líneas vacías en órdenes que
 requieren asignación, pending con pago distinto de pending, fecha futura o
@@ -130,11 +150,23 @@ WHERE EXISTS (SELECT 1 FROM "OrderItem" oi WHERE oi."orderId" = r."orderId"
 SELECT m."productId", sum(m.delta) AS cutover_delta
 FROM "InventoryMovement" m JOIN "OrderEvent" e ON e."orderId" = m."orderId"
 WHERE e.type = 'inventory.backfilled' AND e.metadata->>'classification' = 'reserved'
-AND m.type = 'reserve' GROUP BY m."productId";
+AND m.type = 'reservation_created' GROUP BY m."productId";
 
 -- Auditoría de ajustes futuros, sin exigir una orden ficticia.
 SELECT "productId", delta, quantity, "actorId", reason, "createdAt"
 FROM "InventoryMovement" WHERE type = 'manual_adjustment' ORDER BY "createdAt";
+
+-- Debe quedar vacío: faltan fechas del ciclo de vida persistido.
+SELECT id, status FROM "InventoryReservation"
+WHERE (status IN ('consumed', 'returned') AND "consumedAt" IS NULL)
+   OR (status = 'released' AND "releasedAt" IS NULL)
+   OR (status = 'returned' AND "returnedAt" IS NULL);
+
+-- Evidencia administrativa directa; cotejar con eventos y conciliación externa.
+SELECT id, "cancellationReasonCode", "cancellationNote", "cancelledByUserId", "cancelledAt"
+FROM "Order" WHERE "cancellationSource" = 'admin';
+SELECT "paymentId", reference, note, "recordedByUserId", "recordedAt"
+FROM "PaymentRefund" ORDER BY "recordedAt";
 ```
 
 No se debe igualar stock actual a la suma de todos los movimientos: el ledger no
@@ -165,7 +197,9 @@ auditado con actor autenticado. No ejecutar reembolsos reales como smoke test.
   respaldo completo en un destino validado y verificar stock, órdenes, pagos y
   ledger juntos; volver al release anterior sólo sobre datos compatibles.
 - No borrar reservas ni invertir movimientos a mano. No retirar el valor enum ni
-  volver orderId obligatorio mientras existan ajustes manuales.
+  volver orderId obligatorio mientras existan ajustes manuales. No restaurar los
+  nombres legacy de movimiento (`reserve`, `consume`, `release`, `return`) ni de
+  refund/cancelación después de aplicar la migración 8.
 - Después de reabrir tráfico, no restaurar ciegamente un snapshot viejo: perdería
   compras y pagos nuevos. Detener escrituras, conciliar eventos externos y elaborar
   recuperación con el responsable. Preferir corrección hacia adelante; una reversión

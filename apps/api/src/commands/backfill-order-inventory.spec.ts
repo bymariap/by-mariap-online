@@ -66,8 +66,11 @@ describe("inventory cutover on disposable PostgreSQL", () => {
     expect(await backfillOrderInventory(prisma, { mode: "apply", now })).toMatchObject({ consumed: 1, unknown: 0 });
     expect(await prisma.product.findUnique({ where: { id: product.id } })).toMatchObject({ stockQuantity: 5 });
     const reservation = await prisma.inventoryReservation.findFirst({ include: { items: true } });
-    expect(reservation).toMatchObject({ status: "consumed", expiresAt: null, items: [{ orderItemId: order.items[0].id, productId: product.id, quantity: 2 }] });
+    expect(reservation).toMatchObject({ status: "consumed", expiresAt: null, consumedAt: now, items: [{ orderItemId: order.items[0].id, productId: product.id, quantity: 2 }] });
     expect(await prisma.inventoryMovement.count()).toBe(0);
+    const firstApply = await snapshot();
+    expect(await backfillOrderInventory(prisma, { mode: "apply", now: new Date(now.getTime() + 60_000) })).toMatchObject({ skipped: 1, consumed: 0 });
+    expect(await snapshot()).toEqual(firstApply);
   });
 
   it.each(["2026-09-01T11:29:59Z", "2026-09-01T11:30:00Z"])("expires old/boundary pending %s without stock restoration", async (date) => {
@@ -88,7 +91,7 @@ describe("inventory cutover on disposable PostgreSQL", () => {
     expect(state.products[0].stockQuantity).toBe(3);
     expect(state.reservations[0]).toMatchObject({ status: "active", expiresAt: new Date("2026-09-01T12:15:00Z") });
     expect(state.movements).toHaveLength(1);
-    expect(state.movements[0]).toMatchObject({ type: "reserve", quantity: 2, delta: -2 });
+    expect(state.movements[0]).toMatchObject({ type: "reservation_created", quantity: 2, delta: -2 });
     expect(await backfillOrderInventory(prisma, { mode: "apply", now })).toMatchObject({ skipped: 1, reserved: 0 });
     expect(await snapshot()).toEqual(state);
   });

@@ -131,7 +131,7 @@ describe("Order expiration PostgreSQL", () => {
     expect(await expiration.expireBatch(now)).toEqual({ claimed: 1, expired: 1, released: 1, skipped: 0 });
     expect(await expiration.expireBatch(now)).toEqual(zero);
     expect(await prisma.product.findUniqueOrThrow({ where: { id: future.product.id } })).toMatchObject({ stockQuantity: 0 });
-    expect(await prisma.inventoryMovement.count({ where: { type: "release" } })).toBe(51);
+    expect(await prisma.inventoryMovement.count({ where: { type: "reservation_released" } })).toBe(51);
     expect(await prisma.orderEvent.count({ where: { type: "reservation_timeout", actorId: null } })).toBe(51);
     expect(await prisma.orderEvent.findFirstOrThrow({ where: { type: "reservation_timeout" } })).toMatchObject({
       previousStatus: "pending", nextStatus: "expired", metadata: { actor: "system", reservationId: expect.any(String) },
@@ -152,7 +152,7 @@ describe("Order expiration PostgreSQL", () => {
     expect(await first).toEqual({ claimed: 1, expired: 1, released: 1, skipped: 0 });
     expect(await secondExecutor.expireBatch(now)).toEqual(zero);
     expect(await prisma.product.findUniqueOrThrow({ where: { id: product.id } })).toMatchObject({ stockQuantity: 1 });
-    expect(await prisma.inventoryMovement.count({ where: { orderId: order.id, type: "release" } })).toBe(1);
+    expect(await prisma.inventoryMovement.count({ where: { orderId: order.id, type: "reservation_released" } })).toBe(1);
     expect(await prisma.orderEvent.count({ where: { orderId: order.id, type: "reservation_timeout" } })).toBe(1);
     expect(await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } })).toMatchObject({ status: "expired" });
   });
@@ -247,7 +247,7 @@ describe("Order expiration PostgreSQL", () => {
       expect(await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).toMatchObject({ status: "expired" });
       expect(await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } })).toMatchObject({ status: "expired" });
       expect(await prisma.inventoryReservation.findUniqueOrThrow({ where: { id: reservation.id } })).toMatchObject({ status: "released" });
-      expect(await prisma.inventoryMovement.count({ where: { reservationId: reservation.id, type: "release" } })).toBe(1);
+      expect(await prisma.inventoryMovement.count({ where: { reservationId: reservation.id, type: "reservation_released" } })).toBe(1);
       expect(await prisma.orderEvent.count({ where: { orderId: order.id, type: "reservation_timeout" } })).toBe(1);
     }
     expect(await expiration.expireBatch(now)).toEqual(zero);
@@ -270,7 +270,7 @@ describe("Order expiration PostgreSQL", () => {
     expect(await prisma.product.findUniqueOrThrow({ where: { id: product.id } })).toMatchObject({ stockQuantity: 0 });
     expect(await prisma.inventoryReservation.count({ where: { orderId: order.id, status: "released" } })).toBe(1);
     expect(await prisma.inventoryReservation.count({ where: { orderId: order.id, status: "consumed" } })).toBe(1);
-    expect(await prisma.inventoryMovement.count({ where: { orderId: order.id, type: "release" } })).toBe(1);
+    expect(await prisma.inventoryMovement.count({ where: { orderId: order.id, type: "reservation_released" } })).toBe(1);
     expect(await prisma.orderEvent.count({ where: { orderId: order.id, type: "inventory.acquired" } })).toBe(1);
     expect(await expiration.expireBatch(now)).toEqual(zero);
   });
@@ -288,8 +288,8 @@ describe("Order expiration PostgreSQL", () => {
     expect(await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).toMatchObject({ status: "paid" });
     expect(await prisma.product.findUniqueOrThrow({ where: { id: product.id } })).toMatchObject({ stockQuantity: 0 });
     expect(await prisma.inventoryReservation.count({ where: { orderId: order.id, status: "consumed" } })).toBe(1);
-    expect(await prisma.inventoryMovement.count({ where: { orderId: order.id, type: "consume" } })).toBe(1);
-    expect(await prisma.inventoryMovement.count({ where: { orderId: order.id, type: "release" } })).toBe(0);
+    expect(await prisma.inventoryMovement.count({ where: { orderId: order.id, type: "reservation_consumed" } })).toBe(1);
+    expect(await prisma.inventoryMovement.count({ where: { orderId: order.id, type: "reservation_released" } })).toBe(0);
     expect(await prisma.orderEvent.count({ where: { orderId: order.id, type: "reservation_timeout" } })).toBe(0);
   });
 
@@ -310,7 +310,7 @@ describe("Order expiration PostgreSQL", () => {
       await tx.payment.update({ where: { orderId: approvedPayment.order.id }, data: { status: "approved" } });
     });
     expect(await expiration.expireBatch(now)).toEqual({ claimed: 2, expired: 0, released: 0, skipped: 2 });
-    expect(await prisma.inventoryMovement.count({ where: { type: "release" } })).toBe(0);
+    expect(await prisma.inventoryMovement.count({ where: { type: "reservation_released" } })).toBe(0);
     expect(await prisma.product.count({ where: { stockQuantity: 0 } })).toBe(2);
   });
 
@@ -344,7 +344,7 @@ describe("Order expiration PostgreSQL", () => {
     expect(await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } })).toMatchObject({ status: "pending" });
     expect(await prisma.product.findUniqueOrThrow({ where: { id: product.id } })).toMatchObject({ stockQuantity: 0 });
     expect(await prisma.inventoryReservation.findFirstOrThrow({ where: { orderId: order.id } })).toMatchObject({ status: "active" });
-    expect(await prisma.inventoryMovement.count({ where: { type: "release" } })).toBe(0);
+    expect(await prisma.inventoryMovement.count({ where: { type: "reservation_released" } })).toBe(0);
     expect(await prisma.orderEvent.count({ where: { type: "inventory.released" } })).toBe(0);
     failure.mockRestore();
     expect(await expiration.expireBatch(now)).toEqual({ claimed: 1, expired: 1, released: 1, skipped: 0 });

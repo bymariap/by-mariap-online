@@ -289,8 +289,10 @@ export class OrdersService {
         shippingAddress: true,
         shippingMethod: true,
         cancellationSource: true,
-        cancellationReason: true,
+        cancellationReasonCode: true,
+        cancellationNote: true,
         cancelledAt: true,
+        cancelledByUserId: true,
         createdAt: true,
         updatedAt: true,
         items: {
@@ -317,8 +319,8 @@ export class OrdersService {
               select: {
                 reference: true,
                 note: true,
-                actorId: true,
-                createdAt: true,
+                recordedByUserId: true,
+                recordedAt: true,
               },
             },
           },
@@ -488,6 +490,8 @@ export class OrdersService {
 
       const causeKey = `admin-cancel:${id}`;
       const reason = `Administrative cancellation: ${dto.reasonCode}`;
+      const cancellationNote = dto.note?.trim() || null;
+      const cancelledAt = new Date();
       if (order.status === "pending") {
         await this.inventory.releaseActive(tx, id, reason, causeKey);
       } else if (order.status === "paid" || order.status === "preparing") {
@@ -507,9 +511,10 @@ export class OrdersService {
         data: {
           status: "cancelled",
           cancellationSource: "admin",
-          cancellationReason: dto.reasonCode,
-          cancelledById: actorId,
-          cancelledAt: new Date(),
+          cancellationReasonCode: dto.reasonCode,
+          cancellationNote,
+          cancelledByUserId: actorId,
+          cancelledAt,
         },
       });
       if (cancelled.count !== 1) {
@@ -530,7 +535,7 @@ export class OrdersService {
             metadata: {
               source: "admin",
               reasonCode: dto.reasonCode,
-              note: dto.note?.trim() || null,
+              note: cancellationNote,
             },
           },
         ],
@@ -585,8 +590,8 @@ export class OrdersService {
           paymentId: order.payment.id,
           reference: dto.refundReference,
           note: dto.note,
-          actorId,
-          createdAt: now,
+          recordedByUserId: actorId,
+          recordedAt: now,
         },
       });
       await tx.payment.update({
@@ -834,8 +839,10 @@ export class OrdersService {
     if (!order.cancellationSource || !order.cancelledAt) return null;
     return {
       source: order.cancellationSource,
-      reason: order.cancellationReason,
+      reasonCode: order.cancellationReasonCode,
+      note: order.cancellationNote,
       cancelledAt: order.cancelledAt.toISOString(),
+      cancelledByUserId: order.cancelledByUserId,
     };
   }
 
@@ -844,8 +851,8 @@ export class OrdersService {
     return {
       reference: refund.reference,
       note: refund.note,
-      actorId: refund.actorId,
-      createdAt: refund.createdAt.toISOString(),
+      recordedByUserId: refund.recordedByUserId,
+      recordedAt: refund.recordedAt.toISOString(),
     };
   }
 }

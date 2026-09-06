@@ -39,6 +39,29 @@ function getStatus(error: unknown) {
   return candidate?.status ?? candidate?.response?.status;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function isShortageLine(value: unknown): value is OrderAdminDTO["shortages"][number] {
+  if (!isRecord(value)) return false;
+  return typeof value.productId === "string" &&
+    typeof value.productName === "string" &&
+    typeof value.required === "number" &&
+    typeof value.available === "number" &&
+    typeof value.missing === "number";
+}
+
+function readInventoryShortages(body: unknown): OrderAdminDTO["shortages"] {
+  if (!isRecord(body)) return [];
+  const details = isRecord(body.details) ? body.details : null;
+  const realShape = details?.shortages;
+  if (Array.isArray(realShape) && realShape.every(isShortageLine)) return realShape;
+  const legacyShape = body.shortages;
+  if (Array.isArray(legacyShape) && legacyShape.every(isShortageLine)) return legacyShape;
+  return [];
+}
+
 function safeBackTo(state: unknown) {
   const backTo = (state as { backTo?: unknown } | null)?.backTo;
   return typeof backTo === "string" && /^\/pedidos(?:\?|$)/.test(backTo) ? backTo : "/pedidos";
@@ -103,7 +126,7 @@ function InventoryShortages({ shortages }: { shortages: OrderAdminDTO["shortages
           <SummaryRow label="Disponible" value={String(line.available)} />
           <SummaryRow label="Faltante" value={String(line.missing)} strong />
         </dl>
-        <a className="mt-2 inline-flex min-h-11 items-center rounded-md text-sm underline underline-offset-4 focus:outline-none focus:ring-2 focus:ring-primary/30" href={`/products/${encodeURIComponent(line.productId)}`} target="_blank" rel="noreferrer" aria-label={`Ver producto ${line.productName}`}>Ver producto</a>
+        <a className="mt-2 inline-flex min-h-11 items-center rounded-md text-sm underline underline-offset-4 focus:outline-none focus:ring-2 focus:ring-primary/30" href={`/products/${encodeURIComponent(line.productId)}`} target="_blank" rel="noreferrer" aria-label={`Actualizar inventario ${line.productName}`}>Actualizar inventario</a>
       </section>)}
     </div>
   </section>;
@@ -111,6 +134,10 @@ function InventoryShortages({ shortages }: { shortages: OrderAdminDTO["shortages
 
 export function OrderDetailPage() {
   const { id } = useParams();
+  return <OrderDetail key={id} id={id} />;
+}
+
+function OrderDetail({ id }: { id: string | undefined }) {
   const location = useLocation();
   const queryClient = useQueryClient();
   const { user } = useAuth();
@@ -138,14 +165,15 @@ export function OrderDetailPage() {
       restoreManagementFocus.current = action.kind === "cancel" || action.kind === "refund";
     },
     onError: (error, action) => {
-      const body = error instanceof ApiError ? error.body as { code?: string; shortages?: OrderAdminDTO["shortages"] } | null : null;
+      const body = error instanceof ApiError && isRecord(error.body) ? error.body : null;
       if (action.kind === "allocate" && body?.code === "INVENTORY_SHORTAGE") {
-        setConflictShortages(body.shortages ?? []);
+        setConflictShortages(readInventoryShortages(body));
         setHadInventoryShortage(true);
         setMessage("Aún hay inventario faltante. Revisa todas las líneas y vuelve a verificar.");
         return;
       }
-      if (getStatus(error) === 409 || ["CANCELLATION_NOT_ALLOWED", "REFUND_NOT_PENDING", "REFUND_ALREADY_RECORDED"].includes(body?.code ?? "")) {
+      const errorCode = typeof body?.code === "string" ? body.code : "";
+      if (getStatus(error) === 409 || ["CANCELLATION_NOT_ALLOWED", "REFUND_NOT_PENDING", "REFUND_ALREADY_RECORDED"].includes(errorCode)) {
         setMessage("El pedido cambió mientras lo revisabas. Actualizamos la información para que revises el nuevo estado.");
         setDialog(null);
         restoreManagementFocus.current = action.kind === "cancel" || action.kind === "refund";
@@ -178,7 +206,7 @@ export function OrderDetailPage() {
 
   if (!id) return <ErrorState title="No encontramos este pedido." detail="El enlace es incorrecto." />;
   if (detail.isLoading) return <DetailLoading />;
-  if (detail.isError) return <DetailError error={detail.error} onRetry={() => detail.refetch()} backTo={backTo} />;
+  if (detail.isError && !(detail.data && conflictShortages)) return <DetailError error={detail.error} onRetry={() => detail.refetch()} backTo={backTo} />;
   if (!detail.data) return null;
 
   const order = detail.data;

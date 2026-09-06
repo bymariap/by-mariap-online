@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Fragment, StrictMode } from "react";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { OrderAdminDTO, OrderStatus, PaymentStatus } from "@bymariap/types";
 import { ApiError } from "@/lib/api";
@@ -283,8 +283,8 @@ describe("OrderDetailPage", () => {
     expect(await screen.findByText("Pago aprobado: revisar inventario")).toBeInTheDocument();
     expect(screen.getAllByText("Vestido Aura").length).toBeGreaterThan(0);
     expect(screen.getByText("Blusa Sol")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Ver producto Vestido Aura" })).toHaveAttribute("href", "/products/product-1");
-    expect(screen.getByRole("link", { name: "Ver producto Vestido Aura" })).toHaveAttribute("target", "_blank");
+    expect(screen.getByRole("link", { name: "Actualizar inventario Vestido Aura" })).toHaveAttribute("href", "/products/product-1");
+    expect(screen.getByRole("link", { name: "Actualizar inventario Vestido Aura" })).toHaveAttribute("target", "_blank");
     expect(screen.getByRole("button", { name: "Asignar inventario y continuar" })).toBeInTheDocument();
   });
 
@@ -376,7 +376,7 @@ describe("OrderDetailPage", () => {
     });
   });
 
-  it("mantiene todas las líneas del conflicto, bloquea reenvíos y recarga sin optimismo", async () => {
+  it("mantiene todas las líneas del conflicto real aunque falle el refetch, bloquea reenvíos y recarga sin optimismo", async () => {
     const user = userEvent.setup();
     const shortages = [
       { productId: "p-a", productName: "Vestido nuevo", required: 4, available: 1, missing: 3 },
@@ -392,8 +392,8 @@ describe("OrderDetailPage", () => {
     await user.click(button);
     expect(button).toBeDisabled();
     expect(screen.getByText("Pago aprobado: revisar inventario")).toBeInTheDocument();
-    getOrder.mockResolvedValue({ ...review, shortages });
-    reject(new ApiError(409, { code: "INVENTORY_SHORTAGE", shortages }, "shortage"));
+    getOrder.mockRejectedValueOnce(new Error("refetch failed"));
+    reject(new ApiError(409, { code: "INVENTORY_SHORTAGE", details: { shortages } }, "shortage"));
     const retry = await screen.findByRole("button", { name: "Volver a verificar y continuar" });
     await waitFor(() => expect(retry).toBeEnabled());
     expect(getOrder).toHaveBeenCalledTimes(2);
@@ -418,6 +418,30 @@ describe("OrderDetailPage", () => {
     await user.click(retry);
     expect(await screen.findByRole("button", { name: "Marcar en preparación" })).toBeInTheDocument();
     expect(allocate).toHaveBeenCalledWith("order-1");
+  });
+
+  it("no arrastra los faltantes de un conflicto al navegar a otro pedido", async () => {
+    const user = userEvent.setup();
+    const review = { ...order, status: "payment_review" as const, allowedNextStatuses: [] };
+    getOrder.mockResolvedValueOnce(review)
+      .mockRejectedValueOnce(new Error("refetch failed"))
+      .mockResolvedValueOnce({ ...review, id: "order-2", reference: "SECOND", shortages: [] });
+    vi.mocked(ordersApi.allocateInventory).mockRejectedValueOnce(new ApiError(409, {
+      code: "INVENTORY_SHORTAGE",
+      details: { shortages: [{ productId: "p-old", productName: "Faltante anterior", required: 2, available: 0, missing: 2 }] },
+    }, "shortage"));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(<QueryClientProvider client={client}><MemoryRouter initialEntries={["/pedidos/order-1"]}>
+      <Link to="/pedidos/order-2">Otro pedido</Link>
+      <Routes><Route path="/pedidos/:id" element={<OrderDetailPage />} /></Routes>
+    </MemoryRouter></QueryClientProvider>);
+    await user.click(await screen.findByRole("button", { name: "Asignar inventario y continuar" }));
+    await screen.findByRole("region", { name: "Faltante anterior" });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Volver a verificar y continuar" })).toBeEnabled());
+    await user.click(screen.getByRole("link", { name: "Otro pedido" }));
+    await screen.findByRole("heading", { name: "Pedido SECOND" });
+    expect(screen.queryByRole("region", { name: "Faltante anterior" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Asignar inventario y continuar" })).toBeEnabled();
   });
 
   it.each([

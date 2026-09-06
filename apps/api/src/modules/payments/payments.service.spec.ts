@@ -306,14 +306,15 @@ describe("PaymentsService.processWebhook", () => {
       data: {
         status: "cancelled",
         cancellationSource: "provider",
-        cancellationReason: `Payment ${providerStatus.toLowerCase()}`,
+        cancellationReasonCode: `payment_${providerStatus.toLowerCase()}`,
+        cancellationNote: null,
         cancelledAt: expect.any(Date),
       },
     });
     expect(inventory.releaseActive).toHaveBeenCalledWith(
       db,
       "o1",
-      `Payment ${providerStatus.toLowerCase()}`,
+      `payment_${providerStatus.toLowerCase()}`,
       `webhook:wompi:${checksum}`,
     );
     expect(inventory.releaseActive).toHaveBeenCalledTimes(1);
@@ -331,6 +332,8 @@ describe("PaymentsService.processWebhook", () => {
         reference: "BMR-1",
         status,
         cancellationSource: status === "cancelled" ? "provider" : "system",
+        cancellationReasonCode: status === "cancelled" ? "payment_declined" : "reservation_timeout",
+        cancellationNote: null,
         total: 100000,
         items: [{ id: "oi1", productId: "p1", quantity: 1 }],
         reservations: [{ status: "released" }],
@@ -359,6 +362,7 @@ describe("PaymentsService.processWebhook", () => {
     const { body } = makeEvent("APPROVED");
     const db = webhookDb({ order: {
       id: "o1", reference: "BMR-1", status, cancellationSource: "provider", total: 100000,
+      cancellationReasonCode: "payment_declined", cancellationNote: null,
       items: [{ id: "oi1", productId: "p1", quantity: 2 }], reservations: [{ status: "released" }],
     } });
     inventory.tryAcquireConsumed.mockRejectedValueOnce(outOfStockError([
@@ -386,6 +390,7 @@ describe("PaymentsService.processWebhook", () => {
     const { body } = makeEvent("APPROVED");
     const db = webhookDb({ order: {
       id: "o1", reference: "BMR-1", status: "cancelled", cancellationSource: "admin", total: 100000,
+      cancellationReasonCode: "customer_request", cancellationNote: "Called support",
       items: [], reservations: [{ status: "released" }],
     } });
     (prisma.$transaction as any).mockImplementationOnce(async (fn: any) => fn(db));
@@ -431,6 +436,7 @@ describe("PaymentsService.processWebhook", () => {
     const { body } = makeEvent("APPROVED");
     const db = webhookDb({ order: {
       id: "o1", reference: "BMR-1", status: "cancelled", cancellationSource: "admin", total: 100000,
+      cancellationReasonCode: "customer_request", cancellationNote: null,
       items: [], payment: { status }, reservations: [{ status: "returned" }],
     } });
     (prisma.$transaction as any).mockImplementationOnce(async (fn: any) => fn(db));
@@ -528,6 +534,8 @@ function webhookDb(options: {
     reference: string;
     status: string;
     cancellationSource?: string;
+    cancellationReasonCode?: string;
+    cancellationNote?: string | null;
     payment?: { status: string };
     total: number;
     items: Array<{ id: string; productId: string; quantity: number }>;

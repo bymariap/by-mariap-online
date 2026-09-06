@@ -240,3 +240,90 @@ and cutover assets remain ignored and are not release contents.
 - Tooling warnings listed above are non-functional but should be cleaned up in a
   separate maintenance change; the favicon 404 is likewise pre-existing.
 - No production/shared database, Wompi account, deployment, or push was touched.
+
+## Final audit/schema and shortage-panel fix wave — 2026-09-06
+
+This additive closure record supersedes the abbreviated persisted audit names
+and prior panel behavior described above. BASE for this single wave: `f06f12a`.
+Tasks 1–14 remain complete; their earlier evidence is retained.
+
+- New forward-only migration
+  `20260905000000_align_payment_inventory_audit_schema` aligns Spec section 6:
+  cancellation reason code/note/user, reservation lifecycle timestamps/reason,
+  `reservation_created/consumed/released/returned` movement labels, and refund
+  recorded-by/date. Existing migrations 6 and 7 were not changed. Column and enum
+  renames preserve records; stock is never updated by this migration.
+- Cancellation notes are backfilled from existing order events. Reservation dates
+  use transition events, corresponding movements if the event is absent, then
+  updatedAt as a documented approximation. The existing refund date is renamed,
+  not replaced. For newly classified historical allocations, the cutover command
+  records its explicit classification time in consumedAt, with historical context
+  retained in inventory.backfilled. Rerunning preserves the entire snapshot.
+- Services persist the direct audit fields during the same guarded transitions;
+  the safe DTOs and callers use the renamed fields. Reserve decrements, consume
+  has zero delta, release/return restore once, and manual refund recording does
+  not touch stock. Existing concurrency, cancellation-wins, TTL and permissions
+  tests continue to pass.
+- The admin panel reads the actual `details.shortages` error body, validates its
+  line shape, and preserves all shortage lines when the detail refresh fails.
+  React Query retains data for the current order; the detail component is keyed
+  by order id so conflicts/dialogs do not leak into another order on navigation.
+  Each shortage link now reads “Actualizar inventario”, including its accessible
+  name, and retains its new-tab product editor destination.
+- Only this branch's task-4 and task-5 reports were removed from the Git index.
+  Their physical ignored copies remain byte-equivalent under Git hashing to the
+  prior tracked reports. The pre-existing tracked `.superpowers` report was left
+  unchanged. Detailed local coordination remains in final-fix-report.md.
+
+RED evidence: the initial interrupted implementer recorded missing schema/DTO
+names, cancellation/refund writes and the real-body/CTA UI failure before partial
+production changes. Recovery re-demonstrated the failed-refresh UI regression by
+temporarily removing the fix. Additional PostgreSQL RED was 5 failures/23 passes:
+four historical consumedAt values were null, and a movement-only consumed row
+incorrectly used 10:05 updatedAt instead of 10:00 movement time. The added route
+navigation test was RED because the first order's shortage appeared under the
+second order's heading. All are GREEN in the final runs below.
+
+Commands use the same direct Node runtime and isolated Prisma loader as the
+earlier verification section. Node is
+`C:/Users/Theodoro/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node.exe`;
+API `NODE_OPTIONS` points to `<worktree>/apps/api/.superpowers/task14/runtime.cjs`.
+The sandbox blocks Docker/esbuild/junction traversal, so effective gates ran
+outside that restriction against disposable PostgreSQL and synthetic values only.
+
+| Final gate | Command from the relevant app | Fresh result |
+| --- | --- | --- |
+| API unit, including real-DB cutover tests | `node --experimental-vm-modules node_modules/jest/bin/jest.js --config .superpowers/task14/jest.config.cjs --testPathPattern='src/' --runInBand` | 34 suites, 314/314 PASS; 25.095 s. |
+| API PostgreSQL E2E including migration upgrade | Same Jest command with `--testPathPattern='test/'` | 8 suites, 79/79 PASS; 139.008 s. |
+| Focal migration/backfill | Same Jest config with `src/commands/backfill-order-inventory.spec.ts test/payment-inventory-audit-migration.e2e-spec.ts --runInBand` | 2 suites, 28/28 PASS. |
+| API typecheck | `node node_modules/typescript/bin/tsc --noEmit -p .superpowers/task14/tsconfig.json` | PASS exit 0. |
+| Shared declarations and API build | `node node_modules/typescript/bin/tsc -p ../../packages/types/tsconfig.json --declaration --emitDeclarationOnly`, then `node node_modules/typescript/bin/tsc -p .superpowers/task14/tsconfig.build.json` | Both PASS exit 0. |
+| Admin tests | `node node_modules/vitest/vitest.mjs run --maxWorkers=1 --minWorkers=1 --reporter=dot` | 12 suites, 157/157 PASS, including 89 detail tests. |
+| Admin typecheck/build | `node node_modules/typescript/bin/tsc --noEmit -p ../../.superpowers/final-fix/admin-tsconfig.json`, then `node node_modules/vite/bin/vite.js build` | Both PASS; 1,940 modules. |
+| Storefront tests | Same Vitest command | 7 suites, 53/53 PASS. |
+| Storefront typecheck | `node node_modules/typescript/bin/tsc --noEmit -p ../../.superpowers/final-fix/storefront-tsconfig.json` | PASS exit 0. |
+| Storefront build | `node node_modules/next/dist/bin/next build` | PASS; 16/16 routes, compile/type validation/traces complete. |
+
+E2E synthetic environment: `R2_ENDPOINT=http://127.0.0.1:3499`,
+`R2_ACCESS_KEY_ID=local-unused`, `R2_SECRET_ACCESS_KEY=local-unused`,
+`R2_BUCKET=local-unused`, `R2_PUBLIC_BASE_URL=http://127.0.0.1:3499`.
+An earlier attempt used incorrect variable names and failed setup in three
+unrelated suites (12 tests); the corrected full 79/79 run is the gate above.
+No configuration values were committed. The fresh-schema test applies all eight
+migrations; populated upgrade first applies the original seven, inserts all four
+reservation statuses plus cancellation/refund/movement history, then applies the
+eighth and checks preservation and final names. Its generated clients are isolated
+under test-specific temporary directories.
+
+Storefront build reused the authorized local services/specialists fixture at
+`http://127.0.0.1:60563` through NEXT_PUBLIC_API_BASE_URL and API_INTERNAL_BASE_URL.
+Temporary Next tsconfigPath/one-worker settings were restored, as were the three
+original app tsconfigs. The fixture was stopped. Build artifacts are validation
+only; no new browser walkthrough or canonical junction parity is claimed for this
+wave. The earlier canonical 2 PASS/8 BLOCKED record remains a separate tooling
+boundary, not a substitute for these effective gates.
+
+Final source audit found no legacy field/movement references in active production
+callers, and `git diff --check` passed. Expected tooling warnings and negative-test
+logger output remain visible; temporary font socket retries recovered during the
+successful Next build. No remaining functional blocker was observed.
