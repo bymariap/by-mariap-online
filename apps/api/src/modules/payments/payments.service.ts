@@ -8,6 +8,10 @@ import { PrismaService } from "../../prisma/prisma.service";
 import { WompiClient } from "./wompi.client";
 import { computeEventSignature } from "./wompi.crypto";
 import { OrderBuyer, OrdersService } from "../orders/orders.service";
+import { PaymentStatus, Prisma } from "@prisma/client";
+import { OrderInventoryService } from "../orders/order-inventory.service";
+import { OrderLockService } from "../orders/order-lock.service";
+import { OrderInventoryError } from "../orders/order-errors";
 
 @Injectable()
 export class PaymentsService {
@@ -15,12 +19,36 @@ export class PaymentsService {
     private prisma: PrismaService,
     private wompi: WompiClient,
     private orders: OrdersService,
+    private inventory: OrderInventoryService,
+    private orderLock: OrderLockService,
   ) {}
 
   async createIntent(orderReference: string, buyer: OrderBuyer) {
-    const order = await this.orders.findByReference(orderReference, buyer);
+    const order = await this.orders.findPayableByReference(orderReference, buyer);
+    if (order.status === "expired") {
+      throw new OrderInventoryError({
+        code: "ORDER_EXPIRED",
+        message: "Order has expired",
+      });
+    }
     if (order.status !== "pending") {
       throw new BadRequestException("Order not pending");
+    }
+    if (order.payment?.status !== "pending") {
+      throw new BadRequestException("Payment not pending");
+    }
+    const reservation = order.reservation;
+    if (!reservation || reservation.status !== "active") {
+      throw new OrderInventoryError({
+        code: "RESERVATION_INACTIVE",
+        message: "Order does not have an active inventory reservation",
+      });
+    }
+    if (!reservation.expiresAt || new Date(reservation.expiresAt).getTime() <= Date.now()) {
+      throw new OrderInventoryError({
+        code: "ORDER_EXPIRED",
+        message: "Order inventory reservation has expired",
+      });
     }
     return this.wompi.buildIntent({
       reference: order.reference,
@@ -28,10 +56,11 @@ export class PaymentsService {
     });
   }
 
-  async processWebhook(body: any, headerChecksum: string): Promise<void> {
+  async processWebhook(body: any): Promise<void> {
     const eventSecret = process.env.WOMPI_EVENT_SECRET;
     if (!eventSecret) throw new Error("WOMPI_EVENT_SECRET not configured");
 
+    const providedChecksum = body.signature?.checksum;
     const properties = (body.signature?.properties ?? []) as string[];
     const propertyValues = properties.map((path) => ({
       path,
@@ -44,7 +73,10 @@ export class PaymentsService {
       eventSecret,
     });
 
-    if (expected !== headerChecksum) {
+    if (
+      typeof providedChecksum !== "string" ||
+      expected !== providedChecksum
+    ) {
       throw new UnauthorizedException("Invalid Wompi signature");
     }
 
@@ -70,7 +102,7 @@ export class PaymentsService {
         WITH event_lock AS (
           SELECT pg_advisory_xact_lock(
             hashtext('wompi'),
-            hashtext(${headerChecksum})
+            hashtext(${providedChecksum})
           )
         )
         SELECT 1::int AS "acquired" FROM event_lock
@@ -78,7 +110,7 @@ export class PaymentsService {
 
       const existing = await db.webhookLog.findUnique({
         where: {
-          provider_eventKey: { provider: "wompi", eventKey: headerChecksum },
+          provider_eventKey: { provider: "wompi", eventKey: providedChecksum },
         },
         select: { processedAt: true },
       });
@@ -87,16 +119,25 @@ export class PaymentsService {
         await db.webhookLog.create({
           data: {
             provider: "wompi",
-            eventKey: headerChecksum,
+            eventKey: providedChecksum,
             eventType: body.event ?? "unknown",
             rawPayload: body,
           },
         });
       }
 
-      const order = await db.order.findUnique({
+      const orderMatch = await db.order.findUnique({
         where: { reference: orderRef },
-        include: { items: true },
+        select: { id: true },
+      });
+      if (!orderMatch) {
+        throw new NotFoundException("Order not found for reference");
+      }
+
+      await this.orderLock.lock(db, orderMatch.id);
+      const order = await db.order.findUnique({
+        where: { id: orderMatch.id },
+        include: { items: true, payment: true, reservations: true },
       });
       if (!order) throw new NotFoundException("Order not found for reference");
 
@@ -108,44 +149,40 @@ export class PaymentsService {
         );
       }
 
+      const causeKey = `webhook:wompi:${providedChecksum}`;
       if (wompiStatus === "APPROVED") {
-        const paidTransition = await db.order.updateMany({
-          where: {
-            id: order.id,
-            status: { in: ["pending", "cancelled"] },
-          },
-          data: { status: "paid" },
-        });
-        if (paidTransition.count === 1) {
-          for (const it of order.items) {
-            await db.product.update({
-              where: { id: it.productId },
-              data: { stockQuantity: { decrement: it.quantity } },
-            });
-          }
-        }
-        await db.payment.update({
-          where: { orderId: order.id },
-          data: { status: "approved", providerTxId: tx.id, rawPayload: body },
-        });
-      } else if (
-        wompiStatus === "DECLINED" ||
-        wompiStatus === "VOIDED" ||
-        wompiStatus === "ERROR"
-      ) {
+        await this.reconcileApproved(db, order, tx.id, body, causeKey);
+      } else if (isRejectedWompiStatus(wompiStatus)) {
         if (
-          !["paid", "preparing", "shipped", "delivered"].includes(
-            order.status,
-          )
+          order.status === "pending" &&
+          !SETTLED_PAYMENT_STATUSES.includes(order.payment?.status as PaymentStatus)
         ) {
-          await db.order.updateMany({
+          const reason = REJECTED_WOMPI_CANCELLATION_REASON[wompiStatus];
+          const cancelled = await db.order.updateMany({
             where: { id: order.id, status: "pending" },
-            data: { status: "cancelled" },
-          });
-          await db.payment.updateMany({
-            where: { orderId: order.id, status: { not: "approved" } },
             data: {
-              status: wompiStatus.toLowerCase(),
+              status: "cancelled",
+              cancellationSource: "provider",
+              cancellationReasonCode: reason,
+              cancellationNote: null,
+              cancelledAt: new Date(),
+            },
+          });
+          if (cancelled.count === 1) {
+            await this.inventory.releaseActive(
+              db,
+              order.id,
+              reason,
+              causeKey,
+            );
+          }
+          await db.payment.updateMany({
+            where: {
+              orderId: order.id,
+              status: { notIn: SETTLED_PAYMENT_STATUSES },
+            },
+            data: {
+              status: REJECTED_WOMPI_PAYMENT_STATUS[wompiStatus],
               providerTxId: tx.id,
               rawPayload: body,
             },
@@ -155,12 +192,115 @@ export class PaymentsService {
 
       await db.webhookLog.update({
         where: {
-          provider_eventKey: { provider: "wompi", eventKey: headerChecksum },
+          provider_eventKey: { provider: "wompi", eventKey: providedChecksum },
         },
         data: { processedAt: new Date() },
       });
     });
   }
+
+  private async reconcileApproved(
+    db: Prisma.TransactionClient,
+    order: Prisma.OrderGetPayload<{
+      include: { items: true; payment: true; reservations: true };
+    }>,
+    providerTxId: string,
+    rawPayload: Prisma.InputJsonValue,
+    causeKey: string,
+  ): Promise<void> {
+    if (
+      order.payment?.status === "refund_pending" ||
+      order.payment?.status === "refunded"
+    ) return;
+
+    // An administrative cancellation always wins, even over an earlier approval.
+    if (order.status === "cancelled" && order.cancellationSource === "admin") {
+      await db.payment.update({
+        where: { orderId: order.id },
+        data: { status: "refund_pending", providerTxId, rawPayload },
+      });
+      return;
+    }
+    // In particular, approved + payment_review is already reconciled: a later
+    // delivery must not acquire newly available stock without an admin decision.
+    if (order.payment?.status === "approved") return;
+
+    if (order.status === "pending") {
+      const hasActiveReservation = order.reservations.some(
+        (reservation) => reservation.status === "active",
+      );
+      const consumed = hasActiveReservation
+        ? await this.inventory.consumeActive(db, order.id, causeKey)
+        : null;
+      await db.order.updateMany({
+        where: { id: order.id, status: "pending" },
+        data: { status: consumed ? "paid" : "payment_review" },
+      });
+    } else if (
+      order.status === "expired" ||
+      (order.status === "cancelled" && order.cancellationSource === "provider")
+    ) {
+      // tryAcquireConsumed can lose a later product CAS after earlier decrements.
+      // Only OUT_OF_STOCK is recoverable, and only after reverting ALL acquisition
+      // effects. Other errors abort the outer transaction and leave the event retryable.
+      await db.$executeRaw`SAVEPOINT wompi_inventory_acquisition`;
+      let acquired = false;
+      try {
+        acquired = Boolean(
+          await this.inventory.tryAcquireConsumed(
+            db,
+            order.id,
+            order.items.map((item) => ({
+              orderItemId: item.id,
+              productId: item.productId,
+              quantity: item.quantity,
+            })),
+            causeKey,
+          ),
+        );
+      } catch (error) {
+        if (
+          !(error instanceof OrderInventoryError) ||
+          (error.getResponse() as { code?: string }).code !== "OUT_OF_STOCK"
+        ) throw error;
+        await db.$executeRaw`ROLLBACK TO SAVEPOINT wompi_inventory_acquisition`;
+      }
+      await db.$executeRaw`RELEASE SAVEPOINT wompi_inventory_acquisition`;
+      await db.order.updateMany({
+        where: { id: order.id, status: order.status },
+        data: { status: acquired ? "paid" : "payment_review" },
+      });
+    }
+
+    await db.payment.update({
+      where: { orderId: order.id },
+      data: { status: "approved", providerTxId, rawPayload },
+    });
+  }
+}
+
+const SETTLED_PAYMENT_STATUSES: PaymentStatus[] = [
+  "approved",
+  "refund_pending",
+  "refunded",
+];
+
+const REJECTED_WOMPI_PAYMENT_STATUS = {
+  DECLINED: "declined",
+  VOIDED: "voided",
+  ERROR: "error",
+} as const satisfies Record<string, PaymentStatus>;
+
+const REJECTED_WOMPI_CANCELLATION_REASON = {
+  DECLINED: "payment_declined",
+  VOIDED: "payment_voided",
+  ERROR: "payment_error",
+} as const satisfies Record<keyof typeof REJECTED_WOMPI_PAYMENT_STATUS, string>;
+
+function isRejectedWompiStatus(
+  status: string,
+): status is keyof typeof REJECTED_WOMPI_PAYMENT_STATUS {
+  return status in REJECTED_WOMPI_PAYMENT_STATUS;
 }
 
 function stripPrefix(path: string): string {

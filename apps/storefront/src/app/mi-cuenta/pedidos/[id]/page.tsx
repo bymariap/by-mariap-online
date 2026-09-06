@@ -5,7 +5,7 @@ import { useParams } from "next/navigation";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api/client";
 import { endpoints } from "@/lib/api/endpoints";
-import { OrderStatusPill } from "@/components/order-status-pill";
+import { OrderStatusPill, OrderPaymentStatus, OrderReservationStatus } from "@/components/order-status-pill";
 import { Separator } from "@/components/ui/separator";
 import { formatCop, formatDate } from "@/lib/format";
 import type { OrderDTO } from "@bymariap/types";
@@ -80,7 +80,11 @@ export default function OrderDetailPage() {
           <h1 className="t-display text-foreground">{o.reference}</h1>
           <p className="text-sm font-body text-muted-foreground mt-1">{formatDate(o.createdAt)}</p>
         </div>
-        <OrderStatusPill status={o.status} />
+        <div className="space-y-2">
+          <OrderStatusPill status={o.status} />
+          <OrderPaymentStatus payment={o.payment} />
+          {o.status === "pending" && <OrderReservationStatus reservation={o.reservation} />}
+        </div>
       </div>
 
       <div className="grid lg:grid-cols-2 gap-6">

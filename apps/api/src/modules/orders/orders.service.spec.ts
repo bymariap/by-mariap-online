@@ -8,6 +8,9 @@ import { PrismaService } from "../../prisma/prisma.service";
 import { CartService } from "../cart/cart.service";
 import { ShippingService } from "../shipping/shipping.service";
 import { OrdersService } from "./orders.service";
+import { OrderInventoryService } from "./order-inventory.service";
+import { OrderLockService } from "./order-lock.service";
+import { outOfStockError } from "./order-errors";
 import { hashGuestAccessToken } from "./order-access";
 import { ListOrdersQueryDto } from "./dto/list-orders-query.dto";
 import { plainToInstance } from "class-transformer";
@@ -16,7 +19,9 @@ import { validate } from "class-validator";
 const prisma = mockDeep<PrismaService>();
 const cart = mockDeep<CartService>();
 const shipping = mockDeep<ShippingService>();
-const svc = new OrdersService(prisma, cart, shipping);
+const inventory = mockDeep<OrderInventoryService>();
+const orderLock = mockDeep<OrderLockService>();
+const svc = new OrdersService(prisma, cart, shipping, inventory, orderLock);
 
 const dto = {
   shippingZoneId: "z1",
@@ -34,9 +39,15 @@ describe("OrdersService.createFromCart", () => {
     mockReset(prisma);
     mockReset(cart);
     mockReset(shipping);
+    mockReset(inventory);
+    jest.useFakeTimers().setSystemTime(new Date("2026-09-01T12:00:00.000Z"));
   });
 
-  it("creates order with snapshots, totals and shipping cost", async () => {
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it("creates the order, pending payment and active reservation in one transaction before clearing the cart", async () => {
     cart.getForUser.mockResolvedValueOnce({
       id: "c1",
       items: [
@@ -46,12 +57,12 @@ describe("OrdersService.createFromCart", () => {
           productName: "X",
           productSlug: "x",
           productImageUrl: null,
-          quantity: 2,
+          quantity: 9,
           unitPriceSnapshot: 50000,
-          lineTotal: 100000,
+          lineTotal: 450000,
         },
       ],
-      subtotal: 100000,
+      subtotal: 450000,
     } as any);
     shipping.findById.mockResolvedValueOnce({
       id: "z1",
@@ -61,9 +72,6 @@ describe("OrdersService.createFromCart", () => {
       isPickup: false,
       createdAt: new Date(),
     } as any);
-    (prisma.product as any).findMany.mockResolvedValueOnce([
-      { id: "p1", stockQuantity: 5, name: "X", priceCop: 50000 },
-    ]);
     const orderCreate = jest.fn().mockResolvedValueOnce({
       id: "o1",
       reference: "BMR-…",
@@ -88,12 +96,56 @@ describe("OrdersService.createFromCart", () => {
       createdAt: new Date(),
       updatedAt: new Date(),
     });
+    const paymentCreate = jest.fn().mockResolvedValueOnce({
+      provider: "wompi",
+      status: "pending",
+      providerTxId: null,
+      amount: 110000,
+      currency: "COP",
+      updatedAt: new Date("2026-09-01T12:00:00.000Z"),
+    });
+    const deleteMany = jest.fn().mockResolvedValueOnce({ count: 1 });
+    const tx = {
+      $queryRaw: jest.fn().mockResolvedValueOnce([{ acquired: 1 }]),
+      cart: {
+        findFirst: jest.fn().mockResolvedValueOnce({
+          id: "c1",
+          customerId: "u1",
+          guestToken: null,
+          items: [
+            {
+              id: "ci1",
+              productId: "p1",
+              quantity: 2,
+              unitPriceSnapshot: 50000,
+              product: { name: "X" },
+            },
+          ],
+        }),
+      },
+      order: { create: orderCreate },
+      payment: { create: paymentCreate },
+      cartItem: { deleteMany },
+    };
+    (inventory.reserve as jest.Mock).mockResolvedValueOnce({
+      id: "reservation-1",
+      orderId: "o1",
+      status: "active",
+      expiresAt: new Date("2026-09-01T12:30:00.000Z"),
+      createdAt: new Date("2026-09-01T12:00:00.000Z"),
+      updatedAt: new Date("2026-09-01T12:00:00.000Z"),
+      items: [
+        {
+          id: "reservation-item-1",
+          reservationId: "reservation-1",
+          orderItemId: "oi1",
+          productId: "p1",
+          quantity: 2,
+        },
+      ],
+    } as any);
     (prisma.$transaction as any).mockImplementationOnce(async (fn: any) =>
-      fn({
-        order: { create: orderCreate },
-        payment: { create: jest.fn().mockResolvedValueOnce({}) },
-        cartItem: { deleteMany: jest.fn().mockResolvedValueOnce({}) },
-      }),
+      fn(tx),
     );
 
     const out = await svc.createFromCart(
@@ -104,11 +156,57 @@ describe("OrdersService.createFromCart", () => {
     expect(out.shippingCost).toBe(10000);
     expect(out.total).toBe(110000);
     expect(out.status).toBe("pending");
+    expect(out.payment).toMatchObject({ status: "pending", amount: 110000 });
+    expect(out.reservation).toEqual({
+      status: "active",
+      expiresAt: "2026-09-01T12:30:00.000Z",
+    });
     expect(orderCreate).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.objectContaining({ guestAccessTokenHash: null }),
       }),
     );
+    expect(paymentCreate).toHaveBeenCalledWith({
+      data: {
+        orderId: "o1",
+        provider: "wompi",
+        status: "pending",
+        amount: 110000,
+        currency: "COP",
+      },
+    });
+    expect(inventory.reserve).toHaveBeenCalledWith(
+      tx,
+      "o1",
+      [{ orderItemId: "oi1", productId: "p1", quantity: 2 }],
+      new Date("2026-09-01T12:30:00.000Z"),
+    );
+    expect(tx.$queryRaw).toHaveBeenCalledTimes(1);
+    expect(tx.cart.findFirst).toHaveBeenCalledWith({
+      where: { id: "c1", customerId: "u1" },
+      include: {
+        items: {
+          include: { product: { select: { name: true } } },
+          orderBy: { id: "asc" },
+        },
+      },
+    });
+    expect(prisma.product.findMany).not.toHaveBeenCalled();
+    expect(paymentCreate.mock.invocationCallOrder[0]).toBeLessThan(
+      (inventory.reserve as jest.Mock).mock.invocationCallOrder[0],
+    );
+    expect(
+      (inventory.reserve as jest.Mock).mock.invocationCallOrder[0],
+    ).toBeLessThan(deleteMany.mock.invocationCallOrder[0]);
+    expect(deleteMany).toHaveBeenCalledWith({
+      where: {
+        id: "ci1",
+        cartId: "c1",
+        productId: "p1",
+        quantity: 2,
+        unitPriceSnapshot: 50000,
+      },
+    });
   });
 
   it("stores a hash of the guest token instead of the raw token", async () => {
@@ -141,9 +239,6 @@ describe("OrdersService.createFromCart", () => {
       isPickup: false,
       createdAt: new Date(),
     } as any);
-    (prisma.product as any).findMany.mockResolvedValueOnce([
-      { id: "p1", stockQuantity: 5, name: "X", priceCop: 50000 },
-    ]);
     const orderCreate = jest.fn().mockResolvedValueOnce({
       id: "o1",
       reference: "BMR-GUEST",
@@ -162,9 +257,35 @@ describe("OrdersService.createFromCart", () => {
     });
     (prisma.$transaction as any).mockImplementationOnce(async (fn: any) =>
       fn({
+        $queryRaw: jest.fn().mockResolvedValueOnce([{ acquired: 1 }]),
+        cart: {
+          findFirst: jest.fn().mockResolvedValueOnce({
+            id: "c1",
+            customerId: null,
+            guestToken: "guest-token-1",
+            items: [
+              {
+                id: "ci1",
+                productId: "p1",
+                quantity: 1,
+                unitPriceSnapshot: 50000,
+                product: { name: "X" },
+              },
+            ],
+          }),
+        },
         order: { create: orderCreate },
-        payment: { create: jest.fn().mockResolvedValueOnce({}) },
-        cartItem: { deleteMany: jest.fn().mockResolvedValueOnce({}) },
+        payment: {
+          create: jest.fn().mockResolvedValueOnce({
+            provider: "wompi",
+            status: "pending",
+            providerTxId: null,
+            amount: 60000,
+            currency: "COP",
+            updatedAt: new Date("2026-08-22T12:00:00.000Z"),
+          }),
+        },
+        cartItem: { deleteMany: jest.fn().mockResolvedValueOnce({ count: 1 }) },
       }),
     );
 
@@ -180,33 +301,108 @@ describe("OrdersService.createFromCart", () => {
     expect(JSON.stringify(createData)).not.toContain("guest-token-1");
   });
 
-  it("rejects empty cart", async () => {
-    cart.getForUser.mockResolvedValueOnce({
-      id: "c1",
-      items: [],
-      subtotal: 0,
+  it("returns a structured 409 when a snapshotted cart item changed before checkout claimed it", async () => {
+    cart.getForUser.mockResolvedValueOnce({ id: "c1", items: [] } as any);
+    shipping.findById.mockResolvedValueOnce({
+      id: "z1",
+      name: "Z",
+      cities: [],
+      priceCop: 10000,
+      isPickup: false,
+      createdAt: new Date(),
     } as any);
+    const tx = {
+      $queryRaw: jest.fn().mockResolvedValueOnce([{ acquired: 1 }]),
+      cart: {
+        findFirst: jest.fn().mockResolvedValueOnce({
+          id: "c1",
+          customerId: "u1",
+          guestToken: null,
+          items: [
+            {
+              id: "ci1",
+              productId: "p1",
+              quantity: 1,
+              unitPriceSnapshot: 50000,
+              product: { name: "X" },
+            },
+          ],
+        }),
+      },
+      order: {
+        create: jest.fn().mockResolvedValueOnce({
+          id: "o1",
+          reference: "BMR-CHANGED",
+          status: "pending",
+          customerId: "u1",
+          guestEmail: null,
+          guestPhone: null,
+          subtotal: 50000,
+          shippingCost: 10000,
+          total: 60000,
+          shippingAddress: dto.shippingAddress,
+          shippingMethod: "Z",
+          items: [
+            {
+              id: "oi1",
+              productId: "p1",
+              nameSnapshot: "X",
+              quantity: 1,
+              unitPriceSnapshot: 50000,
+            },
+          ],
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        }),
+      },
+      payment: {
+        create: jest.fn().mockResolvedValueOnce({
+          provider: "wompi",
+          status: "pending",
+          providerTxId: null,
+          amount: 60000,
+          currency: "COP",
+          updatedAt: new Date(),
+        }),
+      },
+      cartItem: { deleteMany: jest.fn().mockResolvedValueOnce({ count: 0 }) },
+    };
+    (inventory.reserve as jest.Mock).mockResolvedValueOnce({
+      id: "reservation-1",
+      status: "active",
+      expiresAt: new Date("2026-09-01T12:30:00.000Z"),
+      items: [],
+    });
+    (prisma.$transaction as any).mockImplementationOnce(async (fn: any) =>
+      fn(tx),
+    );
+
     await expect(
       svc.createFromCart({ userId: "u1", guestToken: null }, dto),
-    ).rejects.toBeInstanceOf(BadRequestException);
+    ).rejects.toMatchObject({
+      status: 409,
+      response: {
+        code: "CART_CHANGED",
+        message: "Cart changed during checkout",
+        details: { itemId: "ci1" },
+      },
+    });
   });
 
-  it("rejects with 409 OUT_OF_STOCK when a product stock is insufficient", async () => {
+  it("rejects when the cart becomes empty before its transaction acquires the lock", async () => {
     cart.getForUser.mockResolvedValueOnce({
       id: "c1",
       items: [
         {
-          id: "ci1",
+          id: "stale-ci1",
           productId: "p1",
           productName: "X",
-          productSlug: "x",
-          productImageUrl: null,
-          quantity: 9,
+          quantity: 1,
           unitPriceSnapshot: 50000,
-          lineTotal: 450000,
+          lineTotal: 50000,
         },
       ],
-      subtotal: 450000,
+      subtotal: 50000,
     } as any);
     shipping.findById.mockResolvedValueOnce({
       id: "z1",
@@ -216,9 +412,147 @@ describe("OrdersService.createFromCart", () => {
       isPickup: false,
       createdAt: new Date(),
     } as any);
-    (prisma.product as any).findMany.mockResolvedValueOnce([
-      { id: "p1", stockQuantity: 5, name: "X", priceCop: 50000 },
-    ]);
+    const orderCreate = jest.fn();
+    (prisma.$transaction as any).mockImplementationOnce(async (fn: any) =>
+      fn({
+        $queryRaw: jest.fn().mockResolvedValueOnce([{ acquired: 1 }]),
+        cart: {
+          findFirst: jest.fn().mockResolvedValueOnce({
+            id: "c1",
+            customerId: "u1",
+            guestToken: null,
+            items: [],
+          }),
+        },
+        order: { create: orderCreate },
+      }),
+    );
+
+    await expect(
+      svc.createFromCart({ userId: "u1", guestToken: null }, dto),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(orderCreate).not.toHaveBeenCalled();
+  });
+
+  it("returns the reservation's 409 OUT_OF_STOCK and leaves cart cleanup to a successful transaction", async () => {
+    cart.getForUser.mockResolvedValueOnce({
+      id: "c1",
+      items: [
+        {
+          id: "ci1",
+          productId: "p1",
+          productName: "X",
+          productSlug: "x",
+          productImageUrl: null,
+          quantity: 1,
+          unitPriceSnapshot: 50000,
+          lineTotal: 50000,
+        },
+        {
+          id: "ci2",
+          productId: "p2",
+          productName: "Y",
+          productSlug: "y",
+          productImageUrl: null,
+          quantity: 2,
+          unitPriceSnapshot: 40000,
+          lineTotal: 80000,
+        },
+      ],
+      subtotal: 130000,
+    } as any);
+    shipping.findById.mockResolvedValueOnce({
+      id: "z1",
+      name: "Z",
+      cities: [],
+      priceCop: 10000,
+      isPickup: false,
+      createdAt: new Date(),
+    } as any);
+    const tx = {
+      $queryRaw: jest.fn().mockResolvedValueOnce([{ acquired: 1 }]),
+      cart: {
+        findFirst: jest.fn().mockResolvedValueOnce({
+          id: "c1",
+          customerId: "u1",
+          guestToken: null,
+          items: [
+            {
+              id: "ci1",
+              productId: "p1",
+              quantity: 1,
+              unitPriceSnapshot: 50000,
+              product: { name: "X" },
+            },
+            {
+              id: "ci2",
+              productId: "p2",
+              quantity: 2,
+              unitPriceSnapshot: 40000,
+              product: { name: "Y" },
+            },
+          ],
+        }),
+      },
+      order: {
+        create: jest.fn().mockResolvedValueOnce({
+          id: "o1",
+          reference: "BMR-RACE",
+          status: "pending",
+          customerId: "u1",
+          guestEmail: null,
+          guestPhone: null,
+          subtotal: 130000,
+          shippingCost: 10000,
+          total: 140000,
+          shippingAddress: dto.shippingAddress,
+          shippingMethod: "Z",
+          items: [
+            {
+              id: "oi1",
+              productId: "p1",
+              nameSnapshot: "X",
+              quantity: 1,
+              unitPriceSnapshot: 50000,
+            },
+            {
+              id: "oi2",
+              productId: "p2",
+              nameSnapshot: "Y",
+              quantity: 2,
+              unitPriceSnapshot: 40000,
+            },
+          ],
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        }),
+      },
+      payment: {
+        create: jest.fn().mockResolvedValueOnce({
+          provider: "wompi",
+          status: "pending",
+          providerTxId: null,
+          amount: 140000,
+          currency: "COP",
+          updatedAt: new Date(),
+        }),
+      },
+      cartItem: { deleteMany: jest.fn() },
+    };
+    (inventory.reserve as jest.Mock).mockRejectedValueOnce(
+      outOfStockError([
+        {
+          productId: "p2",
+          productName: "Y",
+          required: 2,
+          available: 1,
+          missing: 1,
+        },
+      ]),
+    );
+    (prisma.$transaction as any).mockImplementationOnce(async (fn: any) =>
+      fn(tx),
+    );
 
     await expect(
       svc.createFromCart({ userId: "u1", guestToken: null }, dto),
@@ -226,6 +560,17 @@ describe("OrdersService.createFromCart", () => {
       status: 409,
       response: expect.objectContaining({ code: "OUT_OF_STOCK" }),
     });
+    expect(inventory.reserve).toHaveBeenCalledWith(
+      tx,
+      "o1",
+      [
+        { orderItemId: "oi1", productId: "p1", quantity: 1 },
+        { orderItemId: "oi2", productId: "p2", quantity: 2 },
+      ],
+      new Date("2026-09-01T12:30:00.000Z"),
+    );
+    expect(tx.cartItem.deleteMany).not.toHaveBeenCalled();
+    expect(prisma.product.findMany).not.toHaveBeenCalled();
   });
 
   it("requires guest_email + guest_phone when no logged user", async () => {
@@ -301,6 +646,15 @@ const adminOrder = {
 };
 
 describe("ListOrdersQueryDto", () => {
+  it.each(["expired", "payment_review"])(
+    "accepts the %s lifecycle status",
+    async (status) => {
+      const dto = plainToInstance(ListOrdersQueryDto, { status });
+
+      expect(await validate(dto)).toHaveLength(0);
+    },
+  );
+
   it.each([
     [{ page: "0" }],
     [{ pageSize: "101" }],
@@ -459,6 +813,7 @@ describe("OrdersService.listAdmin", () => {
 describe("OrdersService.findAdminById", () => {
   beforeEach(() => {
     mockReset(prisma);
+    mockReset(inventory);
   });
 
   it("returns registered customer, safe detail data, and its next fulfillment status", async () => {
@@ -488,6 +843,111 @@ describe("OrdersService.findAdminById", () => {
     expect(out).not.toHaveProperty("guestAccessTokenHash");
     expect(out.payment).not.toHaveProperty("rawPayload");
   });
+
+  it("serializes contract summaries with ISO dates and never leaks internal payment data", async () => {
+    (prisma.order as any).findUnique.mockResolvedValueOnce({
+      ...adminOrder,
+      cancellationSource: "provider",
+      cancellationReasonCode: "payment_declined",
+      cancellationNote: null,
+      cancelledAt: new Date("2026-09-01T12:01:00.000Z"),
+      cancelledByUserId: null,
+      reservations: [
+        {
+          status: "active",
+          expiresAt: new Date("2026-09-01T12:30:00.000Z"),
+        },
+      ],
+      payment: {
+        ...adminOrder.payment,
+        status: "refunded",
+        refund: {
+          reference: "refund-1",
+          note: "Customer request",
+          recordedByUserId: "admin-1",
+          recordedAt: new Date("2026-09-01T12:02:00.000Z"),
+          rawPayload: { secret: "must-not-leak" },
+        },
+      },
+    });
+
+    const out = await svc.findAdminById("o1");
+
+    expect(out.reservation).toEqual({
+      status: "active",
+      expiresAt: "2026-09-01T12:30:00.000Z",
+    });
+    expect(out.cancellation).toEqual({
+      source: "provider",
+      reasonCode: "payment_declined",
+      note: null,
+      cancelledAt: "2026-09-01T12:01:00.000Z",
+      cancelledByUserId: null,
+    });
+    expect(out.shortages).toEqual([]);
+    expect(out.refund).toEqual({
+      reference: "refund-1",
+      note: "Customer request",
+      recordedByUserId: "admin-1",
+      recordedAt: "2026-09-01T12:02:00.000Z",
+    });
+    expect(out).not.toHaveProperty("guestAccessTokenHash");
+    expect(out.payment).not.toHaveProperty("rawPayload");
+    expect(out.refund).not.toHaveProperty("rawPayload");
+  });
+
+  it("returns every current inventory shortage for a payment review order", async () => {
+    (prisma.order as any).findUnique.mockResolvedValueOnce({
+      ...adminOrder,
+      status: "payment_review",
+    });
+    (inventory.getShortages as jest.Mock).mockResolvedValueOnce([
+      { productId: "p1", productName: "Crema", required: 3, available: 1, missing: 2 },
+      { productId: "p2", productName: "Serum", required: 2, available: 0, missing: 2 },
+    ]);
+
+    const out = await svc.findAdminById("o1");
+
+    expect(out.shortages).toEqual([
+      { productId: "p1", productName: "Crema", required: 3, available: 1, missing: 2 },
+      { productId: "p2", productName: "Serum", required: 2, available: 0, missing: 2 },
+    ]);
+    expect(inventory.getShortages).toHaveBeenCalledWith(prisma, [
+      { orderItemId: "oi1", productId: "p1", quantity: 1 },
+    ]);
+  });
+
+  it.each(["released", "returned"])(
+    "returns the latest %s reservation instead of filtering away its history",
+    async (status) => {
+      (prisma.order as any).findUnique.mockResolvedValueOnce({
+        ...adminOrder,
+        reservations: [
+          {
+            status,
+            expiresAt: new Date("2026-09-01T12:30:00.000Z"),
+          },
+        ],
+      });
+
+      const out = await svc.findAdminById("o1");
+
+      expect(out.reservation).toEqual({
+        status,
+        expiresAt: "2026-09-01T12:30:00.000Z",
+      });
+      expect(prisma.order.findUnique).toHaveBeenCalledWith({
+        where: { id: "o1" },
+        select: expect.objectContaining({
+          reservations: {
+            orderBy: { createdAt: "desc" },
+            take: 1,
+            select: { status: true, expiresAt: true },
+          },
+        }),
+      });
+    },
+  );
 
   it("builds guest identity from the shipping name and returns 404 when absent", async () => {
     (prisma.order as any).findUnique.mockResolvedValueOnce({
@@ -546,6 +1006,26 @@ describe("OrdersService buyer access", () => {
     updatedAt: new Date(),
   };
 
+  it("returns only payment-intent data to the authenticated owner", async () => {
+    (prisma.order as any).findUnique
+      .mockResolvedValueOnce({ customerId: "u1", guestAccessTokenHash: null })
+      .mockResolvedValueOnce({
+        ...buyerOrder,
+        total: 100000,
+        payment: { status: "pending", rawPayload: { secret: "nope" } },
+        reservations: [{ status: "active", expiresAt: new Date("2026-09-01T12:30:00.000Z") }],
+      });
+
+    await expect(svc.findPayableByReference("BMR-1", { userId: "u1" })).resolves.toEqual({
+      id: "o1",
+      reference: "BMR-1",
+      status: "pending",
+      total: 100000,
+      payment: { status: "pending" },
+      reservation: { status: "active", expiresAt: new Date("2026-09-01T12:30:00.000Z") },
+    });
+  });
+
   it("returns an order by reference to its authenticated owner", async () => {
     (prisma.order as any).findUnique
       .mockResolvedValueOnce({
@@ -564,9 +1044,61 @@ describe("OrdersService buyer access", () => {
     });
     expect(prisma.order.findUnique).toHaveBeenNthCalledWith(2, {
       where: { reference: "BMR-1" },
-      include: { items: true },
+      include: expect.objectContaining({
+        items: true,
+        payment: {
+          select: {
+            provider: true,
+            status: true,
+            providerTxId: true,
+            amount: true,
+            currency: true,
+            updatedAt: true,
+          },
+        },
+        reservations: expect.objectContaining({
+          select: { status: true, expiresAt: true },
+        }),
+      }),
     });
   });
+
+  it.each(["released", "returned"])(
+    "returns the latest %s reservation to an authenticated buyer",
+    async (status) => {
+      (prisma.order as any).findUnique
+        .mockResolvedValueOnce({
+          customerId: "u1",
+          guestAccessTokenHash: null,
+        })
+        .mockResolvedValueOnce({
+          ...buyerOrder,
+          reservations: [
+            {
+              status,
+              expiresAt: new Date("2026-09-01T12:30:00.000Z"),
+            },
+          ],
+        });
+
+      const out = await svc.findByReference("BMR-1", { userId: "u1" });
+
+      expect(out.reservation).toEqual({
+        status,
+        expiresAt: "2026-09-01T12:30:00.000Z",
+      });
+      expect(prisma.order.findUnique).toHaveBeenNthCalledWith(2, {
+        where: { reference: "BMR-1" },
+        include: expect.objectContaining({
+          reservations: {
+            orderBy: { createdAt: "desc" },
+            take: 1,
+            select: { status: true, expiresAt: true },
+          },
+        }),
+      });
+    },
+  );
 
   it("hides an order by reference from another user", async () => {
     (prisma.order as any).findUnique.mockResolvedValueOnce({
@@ -633,7 +1165,22 @@ describe("OrdersService buyer access", () => {
     });
     expect(prisma.order.findUnique).toHaveBeenNthCalledWith(2, {
       where: { id: "o1" },
-      include: { items: true },
+      include: expect.objectContaining({
+        items: true,
+        payment: {
+          select: {
+            provider: true,
+            status: true,
+            providerTxId: true,
+            amount: true,
+            currency: true,
+            updatedAt: true,
+          },
+        },
+        reservations: expect.objectContaining({
+          select: { status: true, expiresAt: true },
+        }),
+      }),
     });
   });
 
@@ -735,5 +1282,464 @@ describe("OrdersService.updateStatus", () => {
     await expect(svc.updateStatus("o1", "preparing")).rejects.toBeInstanceOf(
       ConflictException,
     );
+  });
+});
+
+describe("OrdersService.cancelAdmin", () => {
+  beforeEach(() => {
+    mockReset(prisma);
+    mockReset(inventory);
+    mockReset(orderLock);
+  });
+
+  function transactionWith(status: string, paymentStatus: string) {
+    const tx = {
+      order: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: "o1",
+          status,
+          payment: { status: paymentStatus },
+        }),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      payment: { update: jest.fn().mockResolvedValue({}) },
+      orderEvent: { createMany: jest.fn().mockResolvedValue({ count: 1 }) },
+    };
+    (prisma.$transaction as any).mockImplementationOnce(async (work: any) => work(tx));
+    (prisma.order as any).findUnique.mockResolvedValueOnce({
+      ...adminOrder,
+      status: "cancelled",
+      cancellationSource: "admin",
+      cancellationReasonCode: "customer_request",
+      cancellationNote: null,
+      cancelledAt: new Date("2026-09-01T12:00:00.000Z"),
+      cancelledByUserId: "admin-1",
+    });
+    return tx;
+  }
+
+  it("locks and rereads a pending order before cancelling payment and releasing active stock", async () => {
+    const tx = transactionWith("pending", "pending");
+
+    await svc.cancelAdmin(
+      "o1",
+      { reasonCode: "customer_request" },
+      "admin-1",
+    );
+
+    expect(orderLock.lock).toHaveBeenCalledWith(tx, "o1");
+    expect(tx.order.findUnique).toHaveBeenCalledWith({
+      where: { id: "o1" },
+      select: {
+        id: true,
+        status: true,
+        payment: { select: { status: true } },
+      },
+    });
+    expect(inventory.releaseActive).toHaveBeenCalledWith(
+      tx,
+      "o1",
+      "Administrative cancellation: customer_request",
+      "admin-cancel:o1",
+    );
+    expect(inventory.returnConsumed).not.toHaveBeenCalled();
+    expect(tx.payment.update).toHaveBeenCalledWith({
+      where: { orderId: "o1" },
+      data: { status: "cancelled" },
+    });
+  });
+
+  it.each(["paid", "preparing"])(
+    "returns consumed stock and requests a refund for a %s order",
+    async (status) => {
+      const tx = transactionWith(status, "approved");
+
+      await svc.cancelAdmin(
+        "o1",
+        { reasonCode: "stock_issue", note: "  Damaged lot  " },
+        "admin-1",
+      );
+
+      expect(inventory.returnConsumed).toHaveBeenCalledWith(
+        tx,
+        "o1",
+        "Administrative cancellation: stock_issue",
+        "admin-1",
+        "admin-cancel:o1",
+      );
+      expect(inventory.releaseActive).not.toHaveBeenCalled();
+      expect(tx.payment.update).toHaveBeenCalledWith({
+        where: { orderId: "o1" },
+        data: { status: "refund_pending" },
+      });
+      expect(tx.order.updateMany).toHaveBeenCalledWith({
+        where: { id: "o1", status },
+        data: {
+          status: "cancelled",
+          cancellationSource: "admin",
+          cancellationReasonCode: "stock_issue",
+          cancellationNote: "Damaged lot",
+          cancelledByUserId: "admin-1",
+          cancelledAt: expect.any(Date),
+        },
+      });
+      expect(tx.orderEvent.createMany).toHaveBeenCalledWith({
+        data: [
+          {
+            orderId: "o1",
+            idempotencyKey: "admin-cancel:o1:event:order.cancelled",
+            type: "order.cancelled",
+            previousStatus: status,
+            nextStatus: "cancelled",
+            actorId: "admin-1",
+            metadata: {
+              source: "admin",
+              reasonCode: "stock_issue",
+              note: "Damaged lot",
+            },
+          },
+        ],
+        skipDuplicates: true,
+      });
+    },
+  );
+
+  it("marks payment_review for refund without moving inventory", async () => {
+    const tx = transactionWith("payment_review", "approved");
+
+    await svc.cancelAdmin(
+      "o1",
+      { reasonCode: "payment_issue" },
+      "admin-1",
+    );
+
+    expect(inventory.releaseActive).not.toHaveBeenCalled();
+    expect(inventory.returnConsumed).not.toHaveBeenCalled();
+    expect(tx.payment.update).toHaveBeenCalledWith({
+      where: { orderId: "o1" },
+      data: { status: "refund_pending" },
+    });
+  });
+
+  it.each(["shipped", "delivered", "expired", "cancelled"])(
+    "rejects cancellation of %s without inventory or audit side effects",
+    async (status) => {
+      const tx = transactionWith(status, "pending");
+
+      await expect(
+        svc.cancelAdmin("o1", { reasonCode: "fraud_risk" }, "admin-1"),
+      ).rejects.toMatchObject({
+        status: 409,
+        response: expect.objectContaining({ code: "CANCELLATION_NOT_ALLOWED" }),
+      });
+      expect(inventory.releaseActive).not.toHaveBeenCalled();
+      expect(inventory.returnConsumed).not.toHaveBeenCalled();
+      expect(tx.order.updateMany).not.toHaveBeenCalled();
+      expect(tx.orderEvent.createMany).not.toHaveBeenCalled();
+    },
+  );
+
+  it("returns 404 after locking when the order does not exist", async () => {
+    const tx = transactionWith("pending", "pending");
+    tx.order.findUnique.mockResolvedValueOnce(null as any);
+
+    await expect(
+      svc.cancelAdmin("missing", { reasonCode: "duplicate_order" }, "admin-1"),
+    ).rejects.toBeInstanceOf(NotFoundException);
+    expect(orderLock.lock).toHaveBeenCalledWith(tx, "missing");
+  });
+});
+
+describe("OrdersService.recordRefund", () => {
+  beforeEach(() => {
+    mockReset(prisma);
+    mockReset(inventory);
+    mockReset(orderLock);
+    jest.useFakeTimers().setSystemTime(new Date("2026-09-03T12:00:00.000Z"));
+  });
+
+  afterEach(() => jest.useRealTimers());
+
+  function transactionWith(status: string, payment: { id: string; status: string; refund?: { id: string } | null } | null) {
+    const tx = {
+      order: {
+        findUnique: jest.fn().mockResolvedValue({ id: "o1", status, payment }),
+      },
+      payment: { update: jest.fn().mockResolvedValue({}) },
+      paymentRefund: { create: jest.fn().mockResolvedValue({}) },
+      orderEvent: { createMany: jest.fn().mockResolvedValue({ count: 1 }) },
+    };
+    (prisma.$transaction as any).mockImplementationOnce(async (work: any) => work(tx));
+    (prisma.order as any).findUnique.mockResolvedValueOnce({
+      ...adminOrder,
+      status: "cancelled",
+      payment: { ...adminOrder.payment, status: "refunded" },
+    });
+    return tx;
+  }
+
+  it("records one completed external refund under the order lock without touching inventory", async () => {
+    const tx = transactionWith("cancelled", { id: "pay-1", status: "refund_pending", refund: null });
+
+    await svc.recordRefund("o1", { refundReference: "BANK-42", note: "Refund completed" }, "admin-1");
+
+    expect(orderLock.lock).toHaveBeenCalledWith(tx, "o1");
+    expect(tx.paymentRefund.create).toHaveBeenCalledWith({
+      data: {
+        paymentId: "pay-1",
+        reference: "BANK-42",
+        note: "Refund completed",
+        recordedByUserId: "admin-1",
+        recordedAt: new Date("2026-09-03T12:00:00.000Z"),
+      },
+    });
+    expect(tx.payment.update).toHaveBeenCalledWith({
+      where: { id: "pay-1" },
+      data: { status: "refunded" },
+    });
+    expect(tx.orderEvent.createMany).toHaveBeenCalledWith({
+      data: [expect.objectContaining({
+        orderId: "o1", type: "payment.refunded", previousStatus: "cancelled", nextStatus: "cancelled", actorId: "admin-1",
+        metadata: { source: "manual_external_refund" },
+      })],
+      skipDuplicates: true,
+    });
+    expect(inventory.releaseActive).not.toHaveBeenCalled();
+    expect(inventory.returnConsumed).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["paid", "refund_pending"],
+    ["cancelled", "approved"],
+    ["cancelled", "refunded"],
+  ])("rejects %s/%s unless the cancelled payment awaits a refund", async (status, paymentStatus) => {
+    const tx = transactionWith(status, { id: "pay-1", status: paymentStatus, refund: null });
+
+    await expect(svc.recordRefund("o1", { refundReference: "BANK-42" }, "admin-1"))
+      .rejects.toMatchObject({ status: 409, response: expect.objectContaining({ code: "REFUND_NOT_PENDING" }) });
+    expect(tx.paymentRefund.create).not.toHaveBeenCalled();
+    expect(tx.payment.update).not.toHaveBeenCalled();
+  });
+
+  it("rejects a second sequential record without changing payment or creating another event", async () => {
+    const tx = transactionWith("cancelled", { id: "pay-1", status: "refund_pending", refund: { id: "refund-1" } });
+
+    await expect(svc.recordRefund("o1", { refundReference: "BANK-42" }, "admin-1"))
+      .rejects.toMatchObject({ status: 409, response: expect.objectContaining({ code: "REFUND_ALREADY_RECORDED" }) });
+    expect(tx.paymentRefund.create).not.toHaveBeenCalled();
+    expect(tx.payment.update).not.toHaveBeenCalled();
+    expect(tx.orderEvent.createMany).not.toHaveBeenCalled();
+  });
+});
+
+describe("OrdersService.allocateInventory", () => {
+  beforeEach(() => {
+    mockReset(prisma);
+    mockReset(inventory);
+    mockReset(orderLock);
+  });
+
+  function transactionWith(status: string, paymentStatus: string) {
+    const tx = {
+      order: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: "o1",
+          status,
+          payment: { status: paymentStatus },
+          items: [
+            { id: "oi1", productId: "p1", quantity: 3 },
+            { id: "oi2", productId: "p2", quantity: 4 },
+          ],
+        }),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      orderEvent: { createMany: jest.fn().mockResolvedValue({ count: 1 }) },
+    };
+    (prisma.$transaction as any).mockImplementationOnce(async (work: any) =>
+      work(tx),
+    );
+    (prisma.order as any).findUnique.mockResolvedValueOnce({
+      ...adminOrder,
+      status: "paid",
+      payment: { ...adminOrder.payment, status: "approved" },
+    });
+    return tx;
+  }
+
+  it("returns every shortage before acquiring any inventory for a paid payment_review order", async () => {
+    const tx = transactionWith("payment_review", "approved");
+    (prisma.$transaction as any).mockImplementationOnce(async (work: any) => work(tx));
+    const shortages = [
+      { productId: "p1", productName: "One", required: 3, available: 1, missing: 2 },
+      { productId: "p2", productName: "Two", required: 4, available: 0, missing: 4 },
+    ];
+    (inventory.getShortages as jest.Mock)
+      .mockResolvedValueOnce(shortages)
+      .mockResolvedValueOnce(shortages);
+
+    await expect(svc.allocateInventory("o1", "admin-1")).rejects.toMatchObject({
+      status: 409,
+      response: {
+        code: "INVENTORY_SHORTAGE",
+        details: {
+          shortages: [
+            { productId: "p1", productName: "One", required: 3, available: 1, missing: 2 },
+            { productId: "p2", productName: "Two", required: 4, available: 0, missing: 4 },
+          ],
+        },
+      },
+    });
+    expect(orderLock.lock).toHaveBeenCalledWith(tx, "o1");
+    expect(inventory.tryAcquireConsumed).not.toHaveBeenCalled();
+    expect(tx.order.updateMany).not.toHaveBeenCalled();
+    expect(tx.orderEvent.createMany).not.toHaveBeenCalled();
+  });
+
+  it("rejects allocation outside payment_review without inventory side effects", async () => {
+    const tx = transactionWith("paid", "approved");
+
+    await expect(svc.allocateInventory("o1", "admin-1")).rejects.toMatchObject({
+      status: 409,
+      response: expect.objectContaining({ code: "INVALID_ORDER_TRANSITION" }),
+    });
+    expect(inventory.getShortages).not.toHaveBeenCalled();
+    expect(inventory.tryAcquireConsumed).not.toHaveBeenCalled();
+    expect(tx.order.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("rejects a payment_review order whose payment is not approved", async () => {
+    const tx = transactionWith("payment_review", "pending");
+
+    await expect(svc.allocateInventory("o1", "admin-1")).rejects.toMatchObject({
+      status: 409,
+      response: expect.objectContaining({ code: "INVALID_ORDER_TRANSITION" }),
+    });
+    expect(inventory.getShortages).not.toHaveBeenCalled();
+    expect(inventory.tryAcquireConsumed).not.toHaveBeenCalled();
+    expect(tx.order.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("acquires all items, records the administrative transition, and leaves payment approved", async () => {
+    const tx = transactionWith("payment_review", "approved");
+    (inventory.getShortages as jest.Mock).mockResolvedValueOnce([]);
+    (inventory.tryAcquireConsumed as jest.Mock).mockResolvedValueOnce({
+      id: "reservation-1",
+      status: "consumed",
+      expiresAt: null,
+      items: [],
+    });
+
+    const out = await svc.allocateInventory("o1", "admin-1");
+
+    expect(inventory.tryAcquireConsumed).toHaveBeenCalledWith(
+      tx,
+      "o1",
+      [
+        { orderItemId: "oi1", productId: "p1", quantity: 3 },
+        { orderItemId: "oi2", productId: "p2", quantity: 4 },
+      ],
+      "admin-allocate-inventory:o1",
+    );
+    expect(tx.order.updateMany).toHaveBeenCalledWith({
+      where: { id: "o1", status: "payment_review" },
+      data: { status: "paid" },
+    });
+    expect(tx.orderEvent.createMany).toHaveBeenCalledWith({
+      data: [
+        {
+          orderId: "o1",
+          idempotencyKey: "admin-allocate-inventory:o1:event:order.paid",
+          type: "order.paid",
+          previousStatus: "payment_review",
+          nextStatus: "paid",
+          actorId: "admin-1",
+          metadata: { source: "admin_inventory_allocation" },
+        },
+      ],
+      skipDuplicates: true,
+    });
+    expect(out).toMatchObject({ status: "paid", payment: { status: "approved" } });
+  });
+
+  it("rechecks every shortage after a later acquisition CAS rolls back its earlier decrement", async () => {
+    const tx = transactionWith("payment_review", "approved");
+    const rereadTx = {
+      order: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: "o1",
+          status: "payment_review",
+          payment: { status: "approved" },
+          items: [
+            { id: "oi1", productId: "p1", quantity: 3 },
+            { id: "oi2", productId: "p2", quantity: 4 },
+          ],
+        }),
+      },
+    };
+    (prisma.$transaction as jest.Mock).mockReset();
+    (prisma.$transaction as any)
+      .mockImplementationOnce(async (work: any) => work(tx))
+      .mockImplementationOnce(async (work: any) => work(rereadTx));
+    (inventory.getShortages as jest.Mock)
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        { productId: "p1", productName: "One", required: 3, available: 1, missing: 2 },
+        { productId: "p2", productName: "Two", required: 4, available: 0, missing: 4 },
+      ]);
+    (inventory.tryAcquireConsumed as jest.Mock).mockRejectedValueOnce(
+      outOfStockError([
+        { productId: "p2", productName: "Two", required: 4, available: 0, missing: 4 },
+      ]),
+    );
+
+    await expect(svc.allocateInventory("o1", "admin-1")).rejects.toMatchObject({
+      status: 409,
+      response: {
+        code: "INVENTORY_SHORTAGE",
+        details: {
+          shortages: [
+            { productId: "p1", productName: "One", required: 3, available: 1, missing: 2 },
+            { productId: "p2", productName: "Two", required: 4, available: 0, missing: 4 },
+          ],
+        },
+      },
+    });
+    expect(orderLock.lock).toHaveBeenNthCalledWith(1, tx, "o1");
+    expect(orderLock.lock).toHaveBeenNthCalledWith(2, rereadTx, "o1");
+    expect(inventory.getShortages).toHaveBeenNthCalledWith(2, rereadTx, [
+      { orderItemId: "oi1", productId: "p1", quantity: 3 },
+      { orderItemId: "oi2", productId: "p2", quantity: 4 },
+    ]);
+  });
+
+  it("keeps a cancellation that wins between rollback and shortage reread", async () => {
+    const tx = transactionWith("payment_review", "approved");
+    const rereadTx = {
+      order: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: "o1",
+          status: "cancelled",
+          payment: { status: "refund_pending" },
+          items: [],
+        }),
+      },
+    };
+    (prisma.$transaction as jest.Mock).mockReset();
+    (prisma.$transaction as any)
+      .mockImplementationOnce(async (work: any) => work(tx))
+      .mockImplementationOnce(async (work: any) => work(rereadTx));
+    (inventory.getShortages as jest.Mock).mockResolvedValueOnce([]);
+    (inventory.tryAcquireConsumed as jest.Mock).mockRejectedValueOnce(
+      outOfStockError([
+        { productId: "p2", productName: "Two", required: 4, available: 0, missing: 4 },
+      ]),
+    );
+
+    await expect(svc.allocateInventory("o1", "admin-1")).rejects.toMatchObject({
+      status: 409,
+      response: expect.objectContaining({ code: "INVALID_ORDER_TRANSITION" }),
+    });
+    expect(inventory.getShortages).toHaveBeenCalledTimes(1);
+    expect(orderLock.lock).toHaveBeenNthCalledWith(2, rereadTx, "o1");
   });
 });
