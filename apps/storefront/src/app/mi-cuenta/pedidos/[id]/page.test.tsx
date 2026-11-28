@@ -4,10 +4,10 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import OrderDetailPage from "./page";
 
-const { apiGet } = vi.hoisted(() => ({ apiGet: vi.fn() }));
+const { apiGet, apiPost } = vi.hoisted(() => ({ apiGet: vi.fn(), apiPost: vi.fn() }));
 
 vi.mock("next/navigation", () => ({ useParams: () => ({ id: "order-1" }) }));
-vi.mock("@/lib/api/client", () => ({ api: { get: apiGet } }));
+vi.mock("@/lib/api/client", () => ({ api: { get: apiGet, post: apiPost } }));
 
 const order = {
   id: "order-1", reference: "ORDER-123", status: "paid" as const, customerId: "customer-1",
@@ -72,6 +72,25 @@ describe("OrderDetailPage", () => {
       "href",
       `/login?next=${encodeURIComponent("/mi-cuenta/pedidos/order-1")}`,
     );
+  });
+
+  it("ofrece completar el pago solo si el pedido sigue pendiente con reserva vigente", async () => {
+    const pending = {
+      ...order,
+      status: "pending" as const,
+      payment: { provider: "wompi", status: "pending", providerTxId: null, amount: 92000, currency: "COP", updatedAt: order.updatedAt },
+      reservation: { status: "active", expiresAt: new Date(Date.now() + 600_000).toISOString() },
+    };
+    apiGet.mockResolvedValue(pending);
+    renderPage();
+    expect(await screen.findByRole("button", { name: /completar pago/i })).toBeEnabled();
+  });
+
+  it("oculta completar pago en pedidos pagados", async () => {
+    apiGet.mockResolvedValue(order);
+    renderPage();
+    await screen.findByRole("heading", { name: "ORDER-123" });
+    expect(screen.queryByRole("button", { name: /completar pago/i })).not.toBeInTheDocument();
   });
 
   it("permite reintentar un error temporal", async () => {

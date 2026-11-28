@@ -13,6 +13,7 @@ import { OrderStatusPill, OrderPaymentStatus, OrderReservationStatus } from "@/c
 import { Separator } from "@/components/ui/separator";
 import { formatCop, formatDate } from "@/lib/format";
 import { parseWompiReturnParams } from "@/lib/wompi";
+import { ResumePaymentButton } from "@/components/resume-payment-button";
 import { SessionExpiredNotice } from "@/components/session-expired-notice";
 import { apiErrorCode } from "@/lib/api-errors";
 import type { OrderDTO } from "@bymariap/types";
@@ -217,6 +218,7 @@ function ConfirmationContent() {
 
       {/* CTAs */}
       <div className="flex flex-col sm:flex-row gap-3 justify-center">
+        <ResumePaymentButton order={o} onUnavailable={() => order.refetch()} />
         <Link
           href="/productos"
           className="inline-flex h-12 px-8 items-center justify-center rounded-full bg-primary text-primary-foreground font-body text-sm font-medium hover:opacity-90 transition-opacity"
