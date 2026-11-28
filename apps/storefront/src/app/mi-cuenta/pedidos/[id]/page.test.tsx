@@ -64,6 +64,16 @@ describe("OrderDetailPage", () => {
     expect(screen.getByRole("link", { name: /volver a mis pedidos/i })).toHaveAttribute("href", "/mi-cuenta/pedidos");
   });
 
+  it("pide iniciar sesión, con retorno al pedido, cuando la sesión expiró", async () => {
+    renderPage(Object.assign(new Error("Unauthorized"), { status: 401, body: { code: "SESSION_EXPIRED" } }));
+
+    expect(screen.getByText("Tu sesión expiró. Inicia sesión para ver tu pedido.")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /inicia sesión/i })).toHaveAttribute(
+      "href",
+      `/login?next=${encodeURIComponent("/mi-cuenta/pedidos/order-1")}`,
+    );
+  });
+
   it("permite reintentar un error temporal", async () => {
     apiGet.mockRejectedValueOnce(new Error("Network error")).mockResolvedValueOnce(order);
     const user = userEvent.setup();

@@ -118,6 +118,19 @@ describe("ConfirmationPage", () => {
     expect(screen.getByRole("link", { name: /volver a productos/i })).toHaveAttribute("href", "/productos");
   });
 
+  it("pide iniciar sesión, con retorno a la misma URL, cuando la sesión expiró", async () => {
+    apiGet.mockRejectedValue(new ApiError(401, { code: "SESSION_EXPIRED" }, "Unauthorized"));
+    renderPage();
+
+    expect(await screen.findByText("Tu sesión expiró. Inicia sesión para ver tu pedido.")).toBeInTheDocument();
+    expect(screen.queryByText(/no encontramos tu pedido/i)).not.toBeInTheDocument();
+    const link = screen.getByRole("link", { name: /inicia sesión/i });
+    expect(link).toHaveAttribute(
+      "href",
+      `/login?next=${encodeURIComponent("/checkout/confirmacion?orderRef=ORDER-123&id=transaction-123&env=test")}`,
+    );
+  });
+
   it("permite reintentar un error temporal de consulta", async () => {
     apiGet.mockRejectedValueOnce(new Error("Network error")).mockResolvedValueOnce(pendingOrder);
     const user = userEvent.setup();

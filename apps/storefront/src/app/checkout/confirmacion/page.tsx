@@ -13,6 +13,8 @@ import { OrderStatusPill, OrderPaymentStatus, OrderReservationStatus } from "@/c
 import { Separator } from "@/components/ui/separator";
 import { formatCop, formatDate } from "@/lib/format";
 import { parseWompiReturnParams } from "@/lib/wompi";
+import { SessionExpiredNotice } from "@/components/session-expired-notice";
+import { apiErrorCode } from "@/lib/api-errors";
 import type { OrderDTO } from "@bymariap/types";
 
 function ConfirmationContent() {
@@ -42,6 +44,18 @@ function ConfirmationContent() {
         </p>
       </div>
     );
+  if (
+    order.isError &&
+    order.error instanceof ApiError &&
+    order.error.status === 401 &&
+    apiErrorCode(order.error) === "SESSION_EXPIRED"
+  ) {
+    return (
+      <div className="container">
+        <SessionExpiredNotice next={`/checkout/confirmacion?${sp.toString()}`} />
+      </div>
+    );
+  }
   if (order.isError) {
     const isNotFound = order.error instanceof ApiError && order.error.status === 404;
 

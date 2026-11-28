@@ -8,6 +8,8 @@ import { endpoints } from "@/lib/api/endpoints";
 import { OrderStatusPill, OrderPaymentStatus, OrderReservationStatus } from "@/components/order-status-pill";
 import { Separator } from "@/components/ui/separator";
 import { formatCop, formatDate } from "@/lib/format";
+import { SessionExpiredNotice } from "@/components/session-expired-notice";
+import { apiErrorStatus } from "@/lib/api-errors";
 import type { OrderDTO } from "@bymariap/types";
 
 export default function OrderDetailPage() {
@@ -27,6 +29,10 @@ export default function OrderDetailPage() {
         <p className="text-sm font-body text-muted-foreground">Cargando pedido…</p>
       </div>
     );
+  }
+
+  if (order.isError && apiErrorStatus(order.error) === 401) {
+    return <SessionExpiredNotice next={`/mi-cuenta/pedidos/${id}`} />;
   }
 
   if (order.isError) {
