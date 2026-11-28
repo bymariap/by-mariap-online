@@ -3,11 +3,11 @@
 **Fecha:** 2026-06-03
 **Autor:** Theodoro Dikuyama (con asistencia)
 **Estado:** Diseño aprobado — pendiente plan de implementación
-**Relación:** Addendum a la rearquitectura NestJS (`2026-05-14-rearquitectura-nest-design.md`). Se ejecuta **después del Plan 6** (depende de `Consent` + política vigente).
+**Relación:** Addendum al diseño de arquitectura (`2026-05-14-architecture-design.md`). Se ejecuta **después del Plan 6** (depende de `Consent` + política vigente).
 
 ## 1. Contexto y motivación
 
-La rearquitectura asume un modelo "guest-first": el cliente compra (Plan 3) y agenda (Plan 5) como invitado sin obligación de tener cuenta, y las cuentas con login las crea el admin (Plan 1, `POST /admin/users`). No existe auto-registro público.
+El diseño de arquitectura asume un modelo "guest-first": el cliente compra (Plan 3) y agenda (Plan 5) como invitado sin obligación de tener cuenta, y las cuentas con login las crea el admin (Plan 1, `POST /admin/users`). No existe auto-registro público.
 
 Falta una vía para que un visitante cree su propia cuenta `customer` desde el storefront, necesaria para: ver historial de pedidos/citas (`/mi-cuenta`), gestionar privacidad/consentimiento (Plan 6), y agilizar checkouts futuros.
 
