@@ -31,9 +31,10 @@ pnpm exec prisma generate
 pnpm build
 ```
 
-Verificar que todas las migraciones están aplicadas, incluida
-`20260905000000_align_payment_inventory_audit_schema`, y que existe
-`dist/src/commands/backfill-order-inventory.js`. Las migraciones 6-8 añaden
+Verificar que todas las migraciones están aplicadas, incluidas
+`20260905000000_align_payment_inventory_audit_schema` y
+`20260906000000_fix_preconsumed_reservation_consumed_at`, y que existe
+`dist/src/commands/backfill-order-inventory.js`. Las migraciones 6-9 añaden
 reservas/movimientos/pagos auditados, `manual_adjustment`, `orderId = NULL` para
 ajustes manuales, y la auditoría directa requerida por el release:
 `Order.cancellationReasonCode`, `Order.cancellationNote`,
@@ -49,7 +50,11 @@ no recalcula ni modifica stock. Recupera nota/motivo/actor de cancelación desde
 Order y su último evento de cancelación. Para reservas, prioriza los eventos de
 transición; si falta el evento, usa el movimiento correspondiente y finalmente
 updatedAt como aproximación documentada. Un timestamp recuperado por fallback no
-prueba la hora exacta del pago original. Conserva recordedAt del reembolso sin
+prueba la hora exacta del pago original. La migración 9 corrige `consumedAt` de
+las reservas creadas ya consumidas (adquisición tardía y backfill histórico): no
+tienen evento ni movimiento de consumo, así que el fallback tomaba `updatedAt`,
+que en una reserva devuelta después es la hora de la devolución. Para ellas usa
+`createdAt`, el instante en que la reserva tomó el stock. Conserva recordedAt del reembolso sin
 reemplazarlo por la fecha de despliegue. No ejecutar la aplicación anterior tras
 esta migración: sus nombres de columnas y enum ya no son compatibles.
 
@@ -161,6 +166,17 @@ SELECT id, status FROM "InventoryReservation"
 WHERE (status IN ('consumed', 'returned') AND "consumedAt" IS NULL)
    OR (status = 'released' AND "releasedAt" IS NULL)
    OR (status = 'returned' AND "returnedAt" IS NULL);
+
+-- Debe quedar vacío: reservas creadas ya consumidas con consumedAt distinto de
+-- su creación (p. ej. igual a la hora de devolución).
+SELECT r.id, r."createdAt", r."consumedAt", r."returnedAt"
+FROM "InventoryReservation" r
+WHERE r.status IN ('consumed', 'returned')
+  AND r."consumedAt" IS DISTINCT FROM r."createdAt"
+  AND NOT EXISTS (SELECT 1 FROM "OrderEvent" e WHERE e.type = 'inventory.consumed'
+                  AND e.metadata->>'reservationId' = r.id)
+  AND NOT EXISTS (SELECT 1 FROM "InventoryMovement" m WHERE m.type = 'reservation_consumed'
+                  AND m."reservationId" = r.id);
 
 -- Evidencia administrativa directa; cotejar con eventos y conciliación externa.
 SELECT id, "cancellationReasonCode", "cancellationNote", "cancelledByUserId", "cancelledAt"
