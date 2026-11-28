@@ -504,10 +504,10 @@ describe("PaymentsService.processWebhook", () => {
   });
 
   it.each([
-    [9999999, "COP"],
-    [10000000, "USD"],
-  ])("rejects an approved transaction whose amount or currency does not match", async (amount, currency) => {
-    const { body } = makeEvent("APPROVED", "BMR-1", `tx_${currency}`, amount);
+    [9999999, "COP", "AMOUNT_MISMATCH"],
+    [10000000, "USD", "CURRENCY_MISMATCH"],
+  ])("records and acknowledges a transaction whose amount or currency does not match (%s %s)", async (amount, currency, code) => {
+    const { body, checksum } = makeEvent("APPROVED", "BMR-1", `tx_${currency}`, amount);
     body.data.transaction.currency = currency;
     wompi.getTransaction.mockResolvedValueOnce({
       id: `tx_${currency}`,
@@ -519,11 +519,35 @@ describe("PaymentsService.processWebhook", () => {
     const db = webhookDb();
     (prisma.$transaction as any).mockImplementationOnce(async (fn: any) => fn(db));
 
-    await expect(svc.processWebhook(body)).rejects.toBeInstanceOf(
-      BadRequestException,
-    );
+    await expect(svc.processWebhook(body)).resolves.toBeUndefined();
     expect(db.order.updateMany).not.toHaveBeenCalled();
     expect(db.payment.update).not.toHaveBeenCalled();
+    expect(db.webhookLog.update).toHaveBeenCalledWith({
+      where: { provider_eventKey: { provider: "wompi", eventKey: checksum } },
+      data: { processedAt: expect.any(Date), rejectionReason: code },
+    });
+  });
+
+  it("records and acknowledges a transaction whose reference matches no order", async () => {
+    const { body, checksum } = makeEvent("APPROVED", "BMR-NOPE", "tx_unknown");
+    const db = webhookDb();
+    db.order.findUnique = jest.fn().mockResolvedValue(null);
+    (prisma.$transaction as any).mockImplementationOnce(async (fn: any) => fn(db));
+
+    await expect(svc.processWebhook(body)).resolves.toBeUndefined();
+    expect(orderLock.lock).not.toHaveBeenCalled();
+    expect(db.webhookLog.update).toHaveBeenCalledWith({
+      where: { provider_eventKey: { provider: "wompi", eventKey: checksum } },
+      data: { processedAt: expect.any(Date), rejectionReason: "UNKNOWN_REFERENCE" },
+    });
+  });
+
+  it("keeps a failing provider lookup retryable", async () => {
+    const { body } = makeEvent("APPROVED");
+    wompi.getTransaction.mockReset();
+    wompi.getTransaction.mockRejectedValueOnce(new Error("wompi down"));
+    await expect(svc.processWebhook(body)).rejects.toThrow("wompi down");
+    expect(prisma.$transaction).not.toHaveBeenCalled();
   });
 });
 
@@ -536,7 +560,7 @@ function webhookDb(options: {
     cancellationSource?: string;
     cancellationReasonCode?: string;
     cancellationNote?: string | null;
-    payment?: { status: string };
+    payment?: { status: string; providerTxId?: string | null };
     total: number;
     items: Array<{ id: string; productId: string; quantity: number }>;
     reservations?: Array<{ status: string }>;

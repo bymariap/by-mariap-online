@@ -386,6 +386,7 @@ model WebhookLog {
   rawPayload  Json
   receivedAt  DateTime  @default(now())
   processedAt DateTime?
+  rejectionReason String?
 
   @@unique([provider, eventKey])
 }

@@ -1,7 +1,7 @@
 import {
   BadRequestException,
   Injectable,
-  NotFoundException,
+  Logger,
   UnauthorizedException,
 } from "@nestjs/common";
 import { PrismaService } from "../../prisma/prisma.service";
@@ -13,8 +13,15 @@ import { OrderInventoryService } from "../orders/order-inventory.service";
 import { OrderLockService } from "../orders/order-lock.service";
 import { OrderInventoryError } from "../orders/order-errors";
 
+type WebhookRejectionReason =
+  | "UNKNOWN_REFERENCE"
+  | "AMOUNT_MISMATCH"
+  | "CURRENCY_MISMATCH";
+
 @Injectable()
 export class PaymentsService {
+  private readonly logger = new Logger(PaymentsService.name);
+
   constructor(
     private prisma: PrismaService,
     private wompi: WompiClient,
@@ -131,7 +138,8 @@ export class PaymentsService {
         select: { id: true },
       });
       if (!orderMatch) {
-        throw new NotFoundException("Order not found for reference");
+        await this.rejectEvent(db, providedChecksum, "UNKNOWN_REFERENCE", tx.id);
+        return;
       }
 
       await this.orderLock.lock(db, orderMatch.id);
@@ -139,14 +147,18 @@ export class PaymentsService {
         where: { id: orderMatch.id },
         include: { items: true, payment: true, reservations: true },
       });
-      if (!order) throw new NotFoundException("Order not found for reference");
+      if (!order) {
+        await this.rejectEvent(db, providedChecksum, "UNKNOWN_REFERENCE", tx.id);
+        return;
+      }
 
-      const amountMatches = Number(tx.amount_in_cents) === order.total * 100;
-      const currencyMatches = tx.currency === "COP";
-      if (!amountMatches || !currencyMatches) {
-        throw new BadRequestException(
-          "Transaction amount or currency does not match order",
-        );
+      if (Number(tx.amount_in_cents) !== order.total * 100) {
+        await this.rejectEvent(db, providedChecksum, "AMOUNT_MISMATCH", tx.id);
+        return;
+      }
+      if (tx.currency !== "COP") {
+        await this.rejectEvent(db, providedChecksum, "CURRENCY_MISMATCH", tx.id);
+        return;
       }
 
       const causeKey = `webhook:wompi:${providedChecksum}`;
@@ -196,6 +208,23 @@ export class PaymentsService {
         },
         data: { processedAt: new Date() },
       });
+    });
+  }
+
+  // Deterministic rejections never succeed on retry: persist the event as
+  // processed with its reason so Wompi gets a 2xx and redeliveries short-circuit.
+  private async rejectEvent(
+    db: Prisma.TransactionClient,
+    eventKey: string,
+    rejectionReason: WebhookRejectionReason,
+    providerTxId: string,
+  ): Promise<void> {
+    this.logger.warn(
+      `Wompi webhook rejected: ${rejectionReason} (transaction ${providerTxId})`,
+    );
+    await db.webhookLog.update({
+      where: { provider_eventKey: { provider: "wompi", eventKey } },
+      data: { processedAt: new Date(), rejectionReason },
     });
   }
 
