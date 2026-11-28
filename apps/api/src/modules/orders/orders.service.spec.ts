@@ -3,6 +3,7 @@ import {
   BadRequestException,
   ConflictException,
   NotFoundException,
+  UnauthorizedException,
 } from "@nestjs/common";
 import { PrismaService } from "../../prisma/prisma.service";
 import { CartService } from "../cart/cart.service";
@@ -1114,6 +1115,71 @@ describe("OrdersService buyer access", () => {
       where: { reference: "BMR-1" },
       select: { customerId: true, guestAccessTokenHash: true },
     });
+  });
+
+  it("answers SESSION_EXPIRED when a registered order is read with an expired session", async () => {
+    (prisma.order as any).findUnique.mockResolvedValueOnce({
+      customerId: "u1",
+      guestAccessTokenHash: null,
+    });
+
+    const err = await svc
+      .findByReference("BMR-1", { sessionExpired: true })
+      .catch((e) => e);
+
+    expect(err).toBeInstanceOf(UnauthorizedException);
+    expect(err.getResponse()).toMatchObject({ code: "SESSION_EXPIRED" });
+  });
+
+  it("answers SESSION_EXPIRED for unknown and guest orders too, so existence is not revealed", async () => {
+    (prisma.order as any).findUnique.mockResolvedValueOnce(null);
+    await expect(
+      svc.findByReference("BMR-X", { sessionExpired: true }),
+    ).rejects.toBeInstanceOf(UnauthorizedException);
+
+    (prisma.order as any).findUnique.mockResolvedValueOnce({
+      customerId: null,
+      guestAccessTokenHash: hashGuestAccessToken("guest-token-1"),
+    });
+    await expect(
+      svc.findByReference("BMR-1", { sessionExpired: true }),
+    ).rejects.toBeInstanceOf(UnauthorizedException);
+
+    (prisma.order as any).findUnique.mockResolvedValueOnce(null);
+    await expect(
+      svc.findPayableByReference("BMR-X", { sessionExpired: true }),
+    ).rejects.toBeInstanceOf(UnauthorizedException);
+  });
+
+  it("keeps 404 for unknown orders without an expired session", async () => {
+    (prisma.order as any).findUnique.mockResolvedValueOnce(null);
+    await expect(
+      svc.findByReference("BMR-X", {}),
+    ).rejects.toBeInstanceOf(NotFoundException);
+  });
+
+  it("still lets a matching guest cookie read when the session is expired", async () => {
+    (prisma.order as any).findUnique
+      .mockResolvedValueOnce({
+        customerId: null,
+        guestAccessTokenHash: hashGuestAccessToken("guest-token-1"),
+      })
+      .mockResolvedValueOnce({ ...buyerOrder, customerId: null });
+    const out = await svc.findByReference("BMR-1", {
+      guestToken: "guest-token-1",
+      sessionExpired: true,
+    });
+    expect(out.id).toBe("o1");
+  });
+
+  it("answers SESSION_EXPIRED on the payment intent ownership check", async () => {
+    (prisma.order as any).findUnique.mockResolvedValueOnce({
+      customerId: "u1",
+      guestAccessTokenHash: null,
+    });
+    await expect(
+      svc.findPayableByReference("BMR-1", { sessionExpired: true }),
+    ).rejects.toBeInstanceOf(UnauthorizedException);
   });
 
   it("returns a guest order only when the cookie token matches", async () => {

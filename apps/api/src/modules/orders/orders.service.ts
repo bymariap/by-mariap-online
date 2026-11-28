@@ -3,6 +3,7 @@ import {
   ConflictException,
   Injectable,
   NotFoundException,
+  UnauthorizedException,
 } from "@nestjs/common";
 import { randomUUID } from "crypto";
 import { Prisma } from "@prisma/client";
@@ -32,6 +33,8 @@ import { RecordRefundDto } from "./dto/record-refund.dto";
 export interface OrderBuyer {
   userId?: string;
   guestToken?: string;
+  /** The request carried an invalid or expired access token. */
+  sessionExpired?: boolean;
 }
 
 @Injectable()
@@ -797,15 +800,25 @@ export class OrdersService {
     order: { customerId: string | null; guestAccessTokenHash: string | null } | null,
     buyer: OrderBuyer,
   ): asserts order is NonNullable<typeof order> {
-    if (!order) throw new NotFoundException();
-
-    const allowed = order.customerId
-      ? order.customerId === buyer.userId
-      : matchesGuestAccessToken(
-          buyer.guestToken,
-          order.guestAccessTokenHash,
-        );
-    if (!allowed) throw new NotFoundException();
+    const allowed = order
+      ? order.customerId
+        ? order.customerId === buyer.userId
+        : matchesGuestAccessToken(
+            buyer.guestToken,
+            order.guestAccessTokenHash,
+          )
+      : false;
+    if (!order || !allowed) {
+      // With an expired token every denial answers the same way, whether or
+      // not the order exists, so the response is not an existence oracle.
+      if (buyer.sessionExpired) {
+        throw new UnauthorizedException({
+          code: "SESSION_EXPIRED",
+          message: "Session expired",
+        });
+      }
+      throw new NotFoundException();
+    }
   }
 
   private readonly buyerOrderRelations = {
