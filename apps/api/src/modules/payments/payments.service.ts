@@ -8,7 +8,7 @@ import { PrismaService } from "../../prisma/prisma.service";
 import { WompiClient } from "./wompi.client";
 import { computeEventSignature } from "./wompi.crypto";
 import { OrderBuyer, OrdersService } from "../orders/orders.service";
-import { PaymentStatus, Prisma } from "@prisma/client";
+import { OrderStatus, PaymentStatus, Prisma } from "@prisma/client";
 import { OrderInventoryService } from "../orders/order-inventory.service";
 import { OrderLockService } from "../orders/order-lock.service";
 import { OrderInventoryError } from "../orders/order-errors";
@@ -237,6 +237,11 @@ export class PaymentsService {
     rawPayload: Prisma.InputJsonValue,
     causeKey: string,
   ): Promise<void> {
+    const paymentTrace = {
+      providerTxId,
+      previousProviderTxId: order.payment?.providerTxId ?? null,
+      previousPaymentStatus: order.payment?.status ?? null,
+    };
     if (
       order.payment?.status === "refund_pending" ||
       order.payment?.status === "refunded"
@@ -248,12 +253,17 @@ export class PaymentsService {
         where: { orderId: order.id },
         data: { status: "refund_pending", providerTxId, rawPayload },
       });
+      await this.recordOrderEvent(db, order, "payment.late_approval", causeKey, order.status, {
+        ...paymentTrace,
+        paymentStatus: "refund_pending",
+      });
       return;
     }
     // In particular, approved + payment_review is already reconciled: a later
     // delivery must not acquire newly available stock without an admin decision.
     if (order.payment?.status === "approved") return;
 
+    let nextOrderStatus: OrderStatus = order.status;
     if (order.status === "pending") {
       const hasActiveReservation = order.reservations.some(
         (reservation) => reservation.status === "active",
@@ -265,6 +275,7 @@ export class PaymentsService {
         where: { id: order.id, status: "pending" },
         data: { status: consumed ? "paid" : "payment_review" },
       });
+      nextOrderStatus = consumed ? "paid" : "payment_review";
     } else if (
       order.status === "expired" ||
       (order.status === "cancelled" && order.cancellationSource === "provider")
@@ -299,11 +310,36 @@ export class PaymentsService {
         where: { id: order.id, status: order.status },
         data: { status: acquired ? "paid" : "payment_review" },
       });
+      nextOrderStatus = acquired ? "paid" : "payment_review";
     }
 
     await db.payment.update({
       where: { orderId: order.id },
       data: { status: "approved", providerTxId, rawPayload },
+    });
+    await this.recordOrderEvent(db, order, "payment.approved", causeKey, nextOrderStatus, paymentTrace);
+  }
+
+  private async recordOrderEvent(
+    db: Prisma.TransactionClient,
+    order: { id: string; status: OrderStatus },
+    type: string,
+    causeKey: string,
+    nextStatus: OrderStatus,
+    metadata: Prisma.InputJsonObject,
+  ): Promise<void> {
+    await db.orderEvent.createMany({
+      data: [
+        {
+          orderId: order.id,
+          idempotencyKey: `${causeKey}:event:${type}`,
+          type,
+          previousStatus: order.status,
+          nextStatus,
+          metadata,
+        },
+      ],
+      skipDuplicates: true,
     });
   }
 }
