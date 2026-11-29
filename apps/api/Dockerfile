@@ -22,6 +22,8 @@ RUN corepack enable && corepack prepare pnpm@9 --activate
 
 COPY --from=deps /app/node_modules         ./node_modules
 COPY --from=deps /app/apps/api/node_modules ./apps/api/node_modules
+# packages/types extends @bymariap/config-tsconfig through its own workspace link.
+COPY --from=deps /app/packages/types/node_modules ./packages/types/node_modules
 
 # Copy source
 COPY packages/ ./packages/
