@@ -18,6 +18,8 @@ import type { AuthUser } from "../../common/types/auth-user";
 import { OrdersService } from "./orders.service";
 import { CreateOrderDto } from "./dto/create-order.dto";
 import { UpdateOrderStatusDto } from "./dto/update-order-status.dto";
+import { CancelOrderDto } from "./dto/cancel-order.dto";
+import { RecordRefundDto } from "./dto/record-refund.dto";
 import { ListOrdersQueryDto } from "./dto/list-orders-query.dto";
 import { ensureGuestToken, readGuestToken } from "../cart/guest-token";
 
@@ -54,6 +56,7 @@ export class OrdersController {
     return this.svc.findByReference(reference, {
       userId: user?.id,
       guestToken: readGuestToken(req),
+      sessionExpired: (req as any).authExpired === true,
     });
   }
 
@@ -83,5 +86,31 @@ export class OrdersController {
   @RequirePermissions("orders:write:status")
   setStatus(@Param("id") id: string, @Body() dto: UpdateOrderStatusDto) {
     return this.svc.updateStatus(id, dto.status);
+  }
+
+  @Post("admin/orders/:id/allocate-inventory")
+  @RequirePermissions("orders:write:status")
+  allocateInventory(@Param("id") id: string, @CurrentUser() user: AuthUser) {
+    return this.svc.allocateInventory(id, user.id);
+  }
+
+  @Post("admin/orders/:id/cancel")
+  @RequirePermissions("orders:write:cancel")
+  cancel(
+    @Param("id") id: string,
+    @Body() dto: CancelOrderDto,
+    @CurrentUser() user: AuthUser,
+  ) {
+    return this.svc.cancelAdmin(id, dto, user.id);
+  }
+
+  @Post("admin/orders/:id/refund")
+  @RequirePermissions("orders:write:refund")
+  recordRefund(
+    @Param("id") id: string,
+    @Body() dto: RecordRefundDto,
+    @CurrentUser() user: AuthUser,
+  ) {
+    return this.svc.recordRefund(id, dto, user.id);
   }
 }

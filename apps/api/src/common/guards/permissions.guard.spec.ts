@@ -40,6 +40,18 @@ describe('PermissionsGuard', () => {
     expect(guard.canActivate(ctx({ permissions: ['appointments:read'] }))).toBe(true);
   });
 
+  it.each(['orders:write:cancel', 'orders:write:refund', 'orders:write:status'])('allows orders:write for %s', (required) => {
+    reflector.getAllAndOverride.mockReturnValueOnce(false);
+    reflector.getAllAndOverride.mockReturnValueOnce([required]);
+    expect(guard.canActivate(ctx({ permissions: ['orders:write'] }))).toBe(true);
+  });
+
+  it.each(['orders:write:cancel', 'orders:write:refund'])('denies finance read/status permissions for %s', (required) => {
+    reflector.getAllAndOverride.mockReturnValueOnce(false);
+    reflector.getAllAndOverride.mockReturnValueOnce([required]);
+    expect(() => guard.canActivate(ctx({ permissions: ['orders:read', 'orders:write:status'] }))).toThrow(ForbiddenException);
+  });
+
   it('rejects when missing', () => {
     reflector.getAllAndOverride.mockReturnValueOnce(false); // isPublic
     reflector.getAllAndOverride.mockReturnValueOnce(['products:write']); // required

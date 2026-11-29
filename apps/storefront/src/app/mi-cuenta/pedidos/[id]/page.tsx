@@ -5,9 +5,12 @@ import { useParams } from "next/navigation";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api/client";
 import { endpoints } from "@/lib/api/endpoints";
-import { OrderStatusPill } from "@/components/order-status-pill";
+import { OrderStatusPill, OrderPaymentStatus, OrderReservationStatus } from "@/components/order-status-pill";
 import { Separator } from "@/components/ui/separator";
 import { formatCop, formatDate } from "@/lib/format";
+import { ResumePaymentButton } from "@/components/resume-payment-button";
+import { SessionExpiredNotice } from "@/components/session-expired-notice";
+import { apiErrorStatus } from "@/lib/api-errors";
 import type { OrderDTO } from "@bymariap/types";
 
 export default function OrderDetailPage() {
@@ -27,6 +30,10 @@ export default function OrderDetailPage() {
         <p className="text-sm font-body text-muted-foreground">Cargando pedido…</p>
       </div>
     );
+  }
+
+  if (order.isError && apiErrorStatus(order.error) === 401) {
+    return <SessionExpiredNotice next={`/mi-cuenta/pedidos/${id}`} />;
   }
 
   if (order.isError) {
@@ -80,7 +87,15 @@ export default function OrderDetailPage() {
           <h1 className="t-display text-foreground">{o.reference}</h1>
           <p className="text-sm font-body text-muted-foreground mt-1">{formatDate(o.createdAt)}</p>
         </div>
-        <OrderStatusPill status={o.status} />
+        <div className="space-y-2">
+          <OrderStatusPill status={o.status} />
+          <OrderPaymentStatus payment={o.payment} />
+          {o.status === "pending" && <OrderReservationStatus reservation={o.reservation} />}
+        </div>
+      </div>
+
+      <div>
+        <ResumePaymentButton order={o} onUnavailable={() => order.refetch()} />
       </div>
 
       <div className="grid lg:grid-cols-2 gap-6">

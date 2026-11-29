@@ -56,10 +56,23 @@ pnpm --filter @bymariap/storefront dev
 ```
 
 Required env (`apps/storefront/.env.local`):
-- `NEXT_PUBLIC_API_BASE_URL=http://localhost:3001`
+- `NEXT_PUBLIC_API_BASE_URL=/api` (proxy de mismo origen hacia la API)
 - `API_INTERNAL_BASE_URL=http://localhost:3001`
 - `NEXT_PUBLIC_WOMPI_REDIRECT_BASE=https://checkout.wompi.co/p`
 - `NEXT_PUBLIC_SITE_URL=http://localhost:3000`
+
+Para probar Wompi con un túnel público sobre el storefront, configura
+`NEXT_PUBLIC_SITE_URL` con el origen HTTPS del túnel, sin `/` final. El
+storefront publica la API bajo `/api`, de modo que las cookies continúan
+siendo de primer origen y el webhook queda disponible en:
+
+```text
+https://<dominio-publico-storefront>/api/webhooks/wompi
+```
+
+Configura esa URL como URL de eventos en el ambiente correspondiente de
+Wompi. La redirección del navegador usa `/checkout/confirmacion?orderRef=...`;
+Wompi agrega por separado el parámetro `id` de la transacción.
 
 Design source: Stitch project **Cejas Medellín Studio** (id 5755618256776589056).
 
@@ -76,3 +89,8 @@ Run E2E (requires Docker):
 ```bash
 pnpm --filter @bymariap/api test:e2e -- --testPathPattern=availability-slots
 ```
+
+## Payments and inventory MVP
+
+- [Production cutover runbook](docs/runbooks/payments-inventory-cutover.md)
+- [Closure and verification evidence](docs/runbooks/payments-inventory-mvp-closure-evidence.md)

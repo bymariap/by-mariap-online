@@ -4,6 +4,8 @@
 **Autor:** Theodoro Dikuyama
 **Estado:** Diseño aprobado — pendiente plan de implementación
 
+> **Addendum de pagos e inventario (2026-09-01):** `docs/superpowers/specs/2026-09-01-payments-inventory-mvp-closure-design.md` reemplaza las decisiones originales sobre el momento del descuento de stock, expiración, cancelación y reembolso. El addendum es autoritativo para el cierre del MVP.
+
 ## 1. Contexto y motivación
 
 El proyecto actual (`bymariap-online`) usa MedusaJS V2 como backend. Tras 1-2 meses de desarrollo, el dev (solo, full-stack senior, con dominio fuerte en Express/React y menor dominio en Next/Medusa) identifica:
@@ -14,7 +16,7 @@ El proyecto actual (`bymariap-online`) usa MedusaJS V2 como backend. Tras 1-2 me
 - Riesgo de obsolescencia / breaking changes (V1 → V2 ya rompió mucho).
 - Operación solo: cualquier framework con magia oculta multiplica el costo de mantenimiento.
 
-Tras evaluación, la lista de features ecommerce realmente necesarias en MVP es corta (sin variantes, sin cupones, sin impuestos discriminados, sin devoluciones formales, sin DIAN, sin bloqueo de stock). El valor que Medusa aporta se redujo al punto que reescribir es más barato que mantener el híbrido o seguir luchando con la curva.
+Tras evaluación, la lista de features ecommerce realmente necesarias en MVP es corta (sin variantes, sin cupones, sin impuestos discriminados, sin devoluciones formales y sin DIAN). El diseño original no incluía bloqueo de stock; esa decisión fue reemplazada por la reserva al crear la orden definida en el addendum de pagos e inventario de 2026-09-01. El valor que Medusa aporta se redujo al punto que reescribir es más barato que mantener el híbrido o seguir luchando con la curva.
 
 **Decisión:** rearquitectura completa a NestJS como Greenfield en un **repositorio nuevo**. El repo actual queda archivado como referencia visual/de UX para el nuevo admin.
 
@@ -103,7 +105,7 @@ Cada módulo es una carpeta `src/modules/<nombre>` con `controller.ts`, `service
 ### 4.4 `products`
 - Modelo `Product { id, name, slug, description, price_cop, stock_quantity, image_urls[], category_ids[], status }`.
 - Sin variantes (decisión MVP).
-- Inventario simple: campo `stock_quantity` en el producto. Se descuenta al confirmar pago (webhook Wompi), no al agregar al carrito.
+- Inventario simple: `stock_quantity` representa stock disponible. No se reserva al agregar al carrito; se descuenta atómicamente al crear la orden y se gestiona mediante reservas formales. El webhook aprobado consume la reserva sin un segundo descuento.
 - Modelo `Category { id, name, slug }` con relación N-N a `Product`.
 - Estados de producto: `draft`, `published`, `archived`.
 
@@ -118,7 +120,7 @@ Cada módulo es una carpeta `src/modules/<nombre>` con `controller.ts`, `service
 - Modelo `Order { id, customer_id?, guest_email?, guest_phone?, items[], subtotal, shipping_cost, total, status, shipping_address, shipping_method, payment_id?, created_at, updated_at }`.
 - Compra como invitado permitida: si no hay `customer_id`, exige `guest_email` + `guest_phone` (validados en DTO).
 - `OrderItem { id, order_id, product_id, name_snapshot, quantity, unit_price_snapshot }`.
-- Máquina de estados: `pending → paid → preparing → shipped → delivered` (o `cancelled` desde cualquier estado previo a `shipped`).
+- Máquina de estados: `pending → paid → preparing → shipped → delivered`, con `expired`, `payment_review` y `cancelled` según el addendum de pagos e inventario. La cancelación administrativa solo aplica antes de `shipped` y respeta devolución de stock y reembolso.
 - Transiciones se hacen vía métodos de service explícitos (`markAsPaid()`, `markAsShipped()`, etc.), no por update directo del campo.
 
 ### 4.7 `payments`
@@ -126,8 +128,8 @@ Cada módulo es una carpeta `src/modules/<nombre>` con `controller.ts`, `service
 - Endpoint `POST /store/payments/intent` crea intent en Wompi y devuelve datos para el widget del storefront.
 - Webhook `POST /webhooks/wompi`:
   - Valida firma del header `X-Event-Signature` con secret.
-  - Si evento es `transaction.updated` con status `APPROVED` → marca `Order` como `paid` y dispara descuento de stock.
-  - Si status `DECLINED` o `VOIDED` → marca `Order` como `cancelled`.
+  - Si evento es `transaction.updated` con status `APPROVED` → consume una reserva activa y marca `Order` como `paid`; una aprobación tardía sigue las reglas de recuperación o reembolso del addendum.
+  - Si status `DECLINED` o `VOIDED` → marca `Order` como `cancelled` por proveedor y libera una reserva activa.
   - Reintentos: log persistente de webhook recibido (tabla `webhook_log`) para idempotencia.
 
 ### 4.8 `shipping`
@@ -220,10 +222,10 @@ async findAll(user: AuthUser) {
 ### Compra de producto
 1. Storefront agrega item → `POST /store/cart/items` (con `guest_token` cookie si no hay login).
 2. Carrito persiste en DB.
-3. Checkout → `POST /store/orders` crea `Order` en estado `pending` con snapshot de precios.
-4. Storefront pide intent → `POST /store/payments/intent` devuelve datos para widget Wompi.
+3. Checkout → `POST /store/orders` reserva inventario atómicamente y crea `Order` en estado `pending` con snapshot de precios.
+4. Storefront pide intent → `POST /store/payments/intent` valida una reserva activa y vigente antes de devolver datos para Wompi.
 5. Cliente paga en widget.
-6. Wompi llama webhook → backend valida firma → `Order.status = paid` → descuenta `Product.stock_quantity`.
+6. Wompi llama webhook → backend valida firma → `Order.status = paid` → consume la reserva sin volver a descontar `Product.stock_quantity`.
 7. Storefront hace polling a `GET /store/orders/:id` o recibe notificación → muestra página de confirmación.
 
 ### Agendamiento de cita
@@ -247,7 +249,9 @@ async findAll(user: AuthUser) {
 - **Not found:** `404 Not Found`.
 - **Conflictos de negocio:** `409 Conflict` con código específico:
   - `SLOT_TAKEN` — slot ya reservado.
-  - `OUT_OF_STOCK` — producto sin stock al confirmar pago.
+  - `OUT_OF_STOCK` — no fue posible reservar toda la orden.
+  - `ORDER_EXPIRED` — la reserva venció antes de iniciar o reintentar el pago.
+  - `INVENTORY_SHORTAGE` — una orden pagada en revisión todavía tiene productos faltantes.
   - `CANCELLATION_DEADLINE_PASSED` — cancelación tardía.
 - **Errores no manejados:** filtro global de excepciones, log a Sentry (Fase 2), respuesta genérica `500 Internal Server Error`.
 - **Webhook Wompi:** si validación de firma falla → `401`. Si la firma es válida pero hay error procesando → `500` con log persistente. Wompi reintenta automáticamente.
@@ -310,7 +314,7 @@ Estimación gruesa para dev solo full-time. Con interrupciones puede tomar 12-14
 - Facturación electrónica DIAN
 - Múltiples direcciones por cliente
 - Productos digitales / cursos online
-- Bloqueo de stock al agregar al carrito
+- Bloqueo de stock al agregar al carrito (la reserva aprobada para el MVP ocurre al crear la orden)
 - Pago anticipado de cita
 - WhatsApp 100% automático (queda como Fase 3, switch interno del módulo `notifications`)
 - Login social (Google/Apple)

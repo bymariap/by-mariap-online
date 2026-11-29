@@ -6,6 +6,8 @@
 - **Contexto durable:** `apps/admin/PRODUCT.md`
 - **Antecedentes:** `docs/superpowers/plans/2026-05-14-phase3-cart-orders-payments.md`, `docs/superpowers/specs/2026-06-03-storefront-checkout-flow-sp4-design.md` y `docs/superpowers/specs/2026-06-03-storefront-account-sp5a-design.md`
 
+> **Addendum posterior:** las exclusiones y riesgos relacionados con reserva de inventario, expiración, `payment_review`, cancelación administrativa y reembolso fueron reemplazados por `docs/superpowers/specs/2026-09-01-payments-inventory-mvp-closure-design.md`. Este documento se conserva como registro del alcance original del módulo operativo; ante cualquier diferencia en esas materias, el addendum de 2026-09-01 es autoritativo.
+
 ## 1. Contexto
 
 El dominio de pedidos ya existe en `apps/api/src/modules/orders`. El storefront crea órdenes desde el carrito, genera un intent de pago Wompi, vuelve a una pantalla de confirmación y consulta el estado hasta que el webhook resuelve el pago. Los clientes autenticados también cuentan con un historial básico en `/mi-cuenta/pedidos`.
