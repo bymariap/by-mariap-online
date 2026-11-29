@@ -8,6 +8,7 @@ export interface Me {
   phone: string | null;
   role: { id: string; name: string };
   specialist: { id: string } | null;
+  permissions: string[];
 }
 
 export function useMe() {

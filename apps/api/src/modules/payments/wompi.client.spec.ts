@@ -22,10 +22,17 @@ describe("WompiClient", () => {
 
   it("fetches transaction by id from Wompi API", async () => {
     process.env.WOMPI_API_URL = "https://wompi.example";
+    process.env.WOMPI_PUBLIC_KEY = "pub_test_lookup";
     global.fetch = jest.fn().mockResolvedValueOnce({
       ok: true,
       json: async () => ({
-        data: { id: "tx_1", status: "APPROVED", amount_in_cents: 100000 },
+        data: {
+          id: "tx_1",
+          reference: "BMR-1",
+          status: "APPROVED",
+          amount_in_cents: 100000,
+          currency: "COP",
+        },
       }),
     } as any);
     const client = new WompiClient();
@@ -33,7 +40,12 @@ describe("WompiClient", () => {
     expect(tx.status).toBe("APPROVED");
     expect(global.fetch).toHaveBeenCalledWith(
       "https://wompi.example/transactions/tx_1",
-      expect.any(Object),
+      {
+        headers: {
+          Authorization: "Bearer pub_test_lookup",
+          "Content-Type": "application/json",
+        },
+      },
     );
   });
 });

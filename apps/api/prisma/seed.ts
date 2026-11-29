@@ -21,6 +21,8 @@ const PERMISSIONS: string[] = [
   "orders:read:own",
   "orders:write",
   "orders:write:status",
+  "orders:write:cancel",
+  "orders:write:refund",
   // invoices
   "invoices:read",
   // analytics

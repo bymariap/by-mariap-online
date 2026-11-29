@@ -81,7 +81,7 @@ export interface OrderListItemDTO {
   reference: string;
   status: OrderStatus;
   customer: OrderCustomerSummaryDTO;
-  payment: PaymentSummaryDTO;
+  payment: PaymentSummaryDTO | null;
   total: number;
   createdAt: string;
 }
@@ -95,7 +95,7 @@ export interface OrderPageDTO {
 
 export interface OrderAdminDTO extends OrderDTO {
   customer: OrderCustomerSummaryDTO;
-  payment: PaymentSummaryDTO;
+  payment: PaymentSummaryDTO | null;
   allowedNextStatuses: OrderStatus[];
 }
 ```
@@ -431,7 +431,7 @@ Expected: PASS after application behavior is correct.
 pnpm --filter @bymariap/api test:e2e -- wompi-webhook.e2e-spec.ts --runInBand
 ```
 
-Expected: signed approved event pays once and decrements stock once; repeated webhook remains idempotent.
+Expected: the signed transaction id is resolved through Wompi so an unsigned/tampered body reference cannot choose the order; a signed approved event pays once and decrements stock once; concurrent duplicates remain idempotent; amount and currency are reconciled; a later approval can recover a Wompi-cancelled attempt; and a late rejection cannot downgrade an approved payment.
 
 - [ ] **Step 4: Commit**
 

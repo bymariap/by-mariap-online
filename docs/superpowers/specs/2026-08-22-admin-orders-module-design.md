@@ -6,6 +6,8 @@
 - **Contexto durable:** `apps/admin/PRODUCT.md`
 - **Antecedentes:** `docs/superpowers/plans/2026-05-14-phase3-cart-orders-payments.md`, `docs/superpowers/specs/2026-06-03-storefront-checkout-flow-sp4-design.md` y `docs/superpowers/specs/2026-06-03-storefront-account-sp5a-design.md`
 
+> **Addendum posterior:** las exclusiones y riesgos relacionados con reserva de inventario, expiración, `payment_review`, cancelación administrativa y reembolso fueron reemplazados por `docs/superpowers/specs/2026-09-01-payments-inventory-mvp-closure-design.md`. Este documento se conserva como registro del alcance original del módulo operativo; ante cualquier diferencia en esas materias, el addendum de 2026-09-01 es autoritativo.
+
 ## 1. Contexto
 
 El dominio de pedidos ya existe en `apps/api/src/modules/orders`. El storefront crea órdenes desde el carrito, genera un intent de pago Wompi, vuelve a una pantalla de confirmación y consulta el estado hasta que el webhook resuelve el pago. Los clientes autenticados también cuentan con un historial básico en `/mi-cuenta/pedidos`.
@@ -81,7 +83,7 @@ El resultado debe permitir que administración y finanzas:
 4. Una transacción crea `Order`, snapshots de `OrderItem`, `Payment` pendiente y vacía el carrito.
 5. El storefront solicita el intent autorizado y redirige a Wompi.
 6. Wompi redirige el navegador a confirmación, pero ese regreso no confirma el pago.
-7. El webhook firmado es la autoridad: `APPROVED` marca `paid` y descuenta inventario; `DECLINED`, `VOIDED` o `ERROR` marcan `cancelled`.
+7. El webhook firmado es la autoridad: el backend toma el ID firmado, consulta la transacción directamente a Wompi y usa esa respuesta para conciliar referencia, estado, monto y moneda. `APPROVED` marca `paid` y descuenta inventario; `DECLINED`, `VOIDED` o `ERROR` marcan `cancelled`. Un `APPROVED` posterior puede recuperar un intento cancelado por Wompi y prevalece sobre rechazos tardíos.
 8. La confirmación consulta cada tres segundos mientras la orden siga `pending`.
 9. Administración continúa el fulfillment desde `paid` hasta `delivered`.
 
@@ -94,9 +96,10 @@ Las transiciones se separan por actor.
 ```text
 pending → paid
 pending → cancelled
+cancelled → paid (recuperación exclusiva por APPROVED de Wompi)
 ```
 
-Estas transiciones solo ocurren en el procesamiento del webhook validado. El panel no muestra acciones para aprobar o rechazar pagos.
+Estas transiciones solo ocurren en el procesamiento del webhook validado. La referencia recibida en el cuerpo del evento no se usa para seleccionar la orden porque no forma parte de las propiedades firmadas estándar: se consulta `WompiClient.getTransaction` con el ID firmado y autenticación Bearer mediante la llave pública, y se usa la referencia canónica del proveedor. Cada evento se serializa y reclama dentro de la misma transacción para que entregas concurrentes sean idempotentes. Antes de mutar la orden se exige que `amount_in_cents` coincida con el total y que la moneda sea `COP`. La aprobación tiene precedencia terminal: un rechazo tardío no degrada una orden pagada ni un pago aprobado. El panel no muestra acciones para aprobar o rechazar pagos.
 
 ### 6.2 Administración
 
@@ -449,7 +452,10 @@ Durante una mutación:
 | Transición administrativa inválida | `400` | Conserva detalle y hace refetch. |
 | Red o servidor | `5xx` o fallo fetch | Mensaje claro y reintento. |
 | Webhook con firma inválida | `401` | Sin cambio de orden o pago. |
+| Webhook con monto o moneda distintos | `400` | Sin cambio de orden, pago o inventario. |
+| Transacción no conciliable con Wompi | `4xx/5xx` | Sin cambio; Wompi puede reintentar el evento. |
 | Webhook repetido | `2xx` idempotente | Sin segundo descuento de stock. |
+| Webhooks concurrentes del mismo evento | `2xx` idempotente | Un solo procesamiento y un solo descuento de stock. |
 
 ## 15. Estrategia TDD
 
@@ -473,7 +479,7 @@ Durante una mutación:
 - lectura con `orders:read`;
 - escritura con `orders:write:status`;
 - rechazo de aprobación y cancelación manual;
-- regresión completa de webhook Wompi e idempotencia.
+- regresión completa de webhook Wompi: referencia canónica obtenida por ID firmado, idempotencia secuencial y concurrente, conciliación de monto/moneda, recuperación `cancelled → paid` y precedencia de aprobación.
 
 ### 15.3 Admin
 
@@ -539,10 +545,10 @@ La revisión visual se realiza en una pasada conjunta desktop/móvil, una correc
 - El admin lista, busca, filtra y pagina pedidos.
 - El admin consulta artículos, totales, cliente, entrega y resumen del pago.
 - El admin solo ejecuta `paid → preparing → shipped → delivered`.
-- Wompi conserva autoridad exclusiva sobre `pending → paid/cancelled`.
+- Wompi conserva autoridad exclusiva sobre `pending → paid/cancelled` y la recuperación `cancelled → paid` ante un `APPROVED` posterior.
 - `Payment.rawPayload` nunca se expone.
 - Checkout de usuario e invitado continúa redirigiendo a Wompi.
-- El webhook aprobado continúa descontando inventario una sola vez.
+- El webhook aprobado obtiene de Wompi la referencia canónica mediante el ID firmado, descuenta inventario una sola vez incluso con entregas concurrentes, concilia monto/moneda y no puede ser degradado por un rechazo tardío.
 - Listado y detalle son operables en escritorio y móvil.
 - Pruebas, typechecks y builds definidos en la sección 16 terminan sin fallos.
 
