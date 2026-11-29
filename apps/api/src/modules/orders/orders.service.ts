@@ -3,6 +3,7 @@ import {
   ConflictException,
   Injectable,
   NotFoundException,
+  UnauthorizedException,
 } from "@nestjs/common";
 import { randomUUID } from "crypto";
 import { Prisma } from "@prisma/client";
@@ -20,11 +21,20 @@ import {
 import { ListOrdersQueryDto } from "./dto/list-orders-query.dto";
 import { OrderInventoryService } from "./order-inventory.service";
 import { readReservationTtlMinutes } from "./reservation-config";
-import { cartChangedError } from "./order-errors";
+import {
+  cartChangedError,
+  OrderInventoryError,
+  outOfStockError,
+} from "./order-errors";
+import { OrderLockService } from "./order-lock.service";
+import { CancelOrderDto } from "./dto/cancel-order.dto";
+import { RecordRefundDto } from "./dto/record-refund.dto";
 
 export interface OrderBuyer {
   userId?: string;
   guestToken?: string;
+  /** The request carried an invalid or expired access token. */
+  sessionExpired?: boolean;
 }
 
 @Injectable()
@@ -34,6 +44,7 @@ export class OrdersService {
     private cart: CartService,
     private shipping: ShippingService,
     private inventory: OrderInventoryService,
+    private orderLock: OrderLockService,
   ) {}
 
   private readonly reservationTtlMinutes = readReservationTtlMinutes();
@@ -165,6 +176,44 @@ export class OrdersService {
     return this.findBuyerOrder({ reference }, buyer);
   }
 
+  /**
+   * Reads only the fields needed to create a payment intent, after applying
+   * the same ownership check used by all buyer order reads.
+   */
+  async findPayableByReference(reference: string, buyer: OrderBuyer) {
+    const ownership = await this.prisma.order.findUnique({
+      where: { reference },
+      select: { customerId: true, guestAccessTokenHash: true },
+    });
+    this.assertBuyerAccess(ownership, buyer);
+
+    const order = await this.prisma.order.findUnique({
+      where: { reference },
+      select: {
+        id: true,
+        reference: true,
+        status: true,
+        total: true,
+        payment: { select: { status: true } },
+        reservations: {
+          orderBy: { createdAt: "desc" },
+          take: 1,
+          select: { status: true, expiresAt: true },
+        },
+      },
+    });
+    if (!order) throw new NotFoundException();
+
+    return {
+      id: order.id,
+      reference: order.reference,
+      status: order.status,
+      total: order.total,
+      payment: order.payment ? { status: order.payment.status } : null,
+      reservation: order.reservations[0] ?? null,
+    };
+  }
+
   async findMineById(id: string, userId: string) {
     return this.findBuyerOrder({ id }, { userId });
   }
@@ -243,8 +292,10 @@ export class OrdersService {
         shippingAddress: true,
         shippingMethod: true,
         cancellationSource: true,
-        cancellationReason: true,
+        cancellationReasonCode: true,
+        cancellationNote: true,
         cancelledAt: true,
+        cancelledByUserId: true,
         createdAt: true,
         updatedAt: true,
         items: {
@@ -271,8 +322,8 @@ export class OrdersService {
               select: {
                 reference: true,
                 note: true,
-                actorId: true,
-                createdAt: true,
+                recordedByUserId: true,
+                recordedAt: true,
               },
             },
           },
@@ -285,7 +336,17 @@ export class OrdersService {
       },
     });
     if (!order) throw new NotFoundException();
-    return this.shapeAdminDetail(order);
+    const shortages = order.status === "payment_review"
+      ? await this.inventory.getShortages(
+          this.prisma as unknown as Prisma.TransactionClient,
+          order.items.map((item) => ({
+            orderItemId: item.id,
+            productId: item.productId,
+            quantity: item.quantity,
+          })),
+        )
+      : [];
+    return this.shapeAdminDetail(order, shortages);
   }
 
   async updateStatus(id: string, next: OrderStatus) {
@@ -306,6 +367,255 @@ export class OrdersService {
     if (updated.count === 0) {
       throw new ConflictException("Order status changed before this update");
     }
+    return this.findAdminById(id);
+  }
+
+  async allocateInventory(id: string, actorId: string): Promise<OrderAdminDTO> {
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        const { order, items } = await this.readAllocatableOrder(tx, id);
+        const shortages = await this.inventory.getShortages(tx, items);
+        if (shortages.length > 0) throw outOfStockError(shortages);
+
+        await this.inventory.tryAcquireConsumed(
+          tx,
+          order.id,
+          items,
+          `admin-allocate-inventory:${order.id}`,
+        );
+        const updated = await tx.order.updateMany({
+          where: { id: order.id, status: "payment_review" },
+          data: { status: "paid" },
+        });
+        if (updated.count !== 1) {
+          throw new ConflictException({
+            code: "INVALID_ORDER_TRANSITION",
+            message: "Order status changed before inventory allocation",
+          });
+        }
+        await tx.orderEvent.createMany({
+          data: [
+            {
+              orderId: order.id,
+              idempotencyKey: `admin-allocate-inventory:${order.id}:event:order.paid`,
+              type: "order.paid",
+              previousStatus: "payment_review",
+              nextStatus: "paid",
+              actorId,
+              metadata: { source: "admin_inventory_allocation" },
+            },
+          ],
+          skipDuplicates: true,
+        });
+      });
+    } catch (error) {
+      if (error instanceof OrderInventoryError) {
+        const response = error.getResponse() as {
+          code?: string;
+        };
+        if (response.code === "OUT_OF_STOCK") {
+          const shortages = await this.prisma.$transaction(async (tx) => {
+            const { items } = await this.readAllocatableOrder(tx, id);
+            return this.inventory.getShortages(tx, items);
+          });
+          throw new ConflictException({
+            code: "INVENTORY_SHORTAGE",
+            message: "Insufficient stock for one or more products",
+            details: { shortages },
+          });
+        }
+      }
+      throw error;
+    }
+    return this.findAdminById(id);
+  }
+
+  private async readAllocatableOrder(
+    tx: Prisma.TransactionClient,
+    id: string,
+  ) {
+    await this.orderLock.lock(tx, id);
+    const order = await tx.order.findUnique({
+      where: { id },
+      select: {
+        id: true,
+        status: true,
+        items: {
+          select: { id: true, productId: true, quantity: true },
+          orderBy: { id: "asc" },
+        },
+        payment: { select: { status: true } },
+      },
+    });
+    if (!order) throw new NotFoundException();
+    if (
+      order.status !== "payment_review" ||
+      order.payment?.status !== "approved"
+    ) {
+      throw new ConflictException({
+        code: "INVALID_ORDER_TRANSITION",
+        message: "Inventory can only be allocated to an approved payment_review order",
+      });
+    }
+    return {
+      order,
+      items: order.items.map((item) => ({
+        orderItemId: item.id,
+        productId: item.productId,
+        quantity: item.quantity,
+      })),
+    };
+  }
+
+  async cancelAdmin(
+    id: string,
+    dto: CancelOrderDto,
+    actorId: string,
+  ): Promise<OrderAdminDTO> {
+    await this.prisma.$transaction(async (tx) => {
+      await this.orderLock.lock(tx, id);
+      const order = await tx.order.findUnique({
+        where: { id },
+        select: {
+          id: true,
+          status: true,
+          payment: { select: { status: true } },
+        },
+      });
+      if (!order) throw new NotFoundException();
+      if (!ADMIN_CANCELLABLE_STATUSES.includes(order.status)) {
+        throw new ConflictException({
+          code: "CANCELLATION_NOT_ALLOWED",
+          message: "This order cannot be cancelled",
+          details: { status: order.status },
+        });
+      }
+
+      const causeKey = `admin-cancel:${id}`;
+      const reason = `Administrative cancellation: ${dto.reasonCode}`;
+      const cancellationNote = dto.note?.trim() || null;
+      const cancelledAt = new Date();
+      if (order.status === "pending") {
+        await this.inventory.releaseActive(tx, id, reason, causeKey);
+      } else if (order.status === "paid" || order.status === "preparing") {
+        await this.inventory.returnConsumed(tx, id, reason, actorId, causeKey);
+      }
+
+      await tx.payment.update({
+        where: { orderId: id },
+        data: {
+          status: order.status === "pending" ? "cancelled" : "refund_pending",
+        },
+      });
+      // Fulfillment uses an optimistic update rather than the shared lock.
+      // Losing its CAS must roll back stock/payment changes made above.
+      const cancelled = await tx.order.updateMany({
+        where: { id, status: order.status },
+        data: {
+          status: "cancelled",
+          cancellationSource: "admin",
+          cancellationReasonCode: dto.reasonCode,
+          cancellationNote,
+          cancelledByUserId: actorId,
+          cancelledAt,
+        },
+      });
+      if (cancelled.count !== 1) {
+        throw new ConflictException({
+          code: "CANCELLATION_NOT_ALLOWED",
+          message: "Order status changed before cancellation",
+        });
+      }
+      await tx.orderEvent.createMany({
+        data: [
+          {
+            orderId: id,
+            idempotencyKey: `${causeKey}:event:order.cancelled`,
+            type: "order.cancelled",
+            previousStatus: order.status,
+            nextStatus: "cancelled",
+            actorId,
+            metadata: {
+              source: "admin",
+              reasonCode: dto.reasonCode,
+              note: cancellationNote,
+            },
+          },
+        ],
+        skipDuplicates: true,
+      });
+    });
+    return this.findAdminById(id);
+  }
+
+  /**
+   * Records the outcome of a refund completed outside this application.
+   * It intentionally does not call Wompi or move money.
+   */
+  async recordRefund(
+    id: string,
+    dto: RecordRefundDto,
+    actorId: string,
+  ): Promise<OrderAdminDTO> {
+    await this.prisma.$transaction(async (tx) => {
+      await this.orderLock.lock(tx, id);
+      const order = await tx.order.findUnique({
+        where: { id },
+        select: {
+          id: true,
+          status: true,
+          payment: {
+            select: {
+              id: true,
+              status: true,
+              refund: { select: { id: true } },
+            },
+          },
+        },
+      });
+      if (!order) throw new NotFoundException();
+      if (order.payment?.refund) {
+        throw new ConflictException({
+          code: "REFUND_ALREADY_RECORDED",
+          message: "A completed refund is already recorded for this payment",
+        });
+      }
+      if (order.status !== "cancelled" || order.payment?.status !== "refund_pending") {
+        throw new ConflictException({
+          code: "REFUND_NOT_PENDING",
+          message: "Only cancelled orders with a refund_pending payment can record a refund",
+        });
+      }
+
+      const now = new Date();
+      await tx.paymentRefund.create({
+        data: {
+          paymentId: order.payment.id,
+          reference: dto.refundReference,
+          note: dto.note,
+          recordedByUserId: actorId,
+          recordedAt: now,
+        },
+      });
+      await tx.payment.update({
+        where: { id: order.payment.id },
+        data: { status: "refunded" },
+      });
+      await tx.orderEvent.createMany({
+        data: [
+          {
+            orderId: id,
+            idempotencyKey: `admin-record-refund:${order.payment.id}:event:payment.refunded`,
+            type: "payment.refunded",
+            previousStatus: "cancelled",
+            nextStatus: "cancelled",
+            actorId,
+            metadata: { source: "manual_external_refund" },
+          },
+        ],
+        skipDuplicates: true,
+      });
+    });
     return this.findAdminById(id);
   }
 
@@ -374,7 +684,10 @@ export class OrdersService {
     };
   }
 
-  private shapeAdminDetail(order: any): OrderAdminDTO {
+  private shapeAdminDetail(
+    order: any,
+    shortages: OrderAdminDTO["shortages"] = [],
+  ): OrderAdminDTO {
     return {
       id: order.id,
       reference: order.reference,
@@ -400,7 +713,7 @@ export class OrdersService {
       payment: this.shapeAdminPayment(order.payment),
       reservation: this.shapeReservation(order.reservations?.[0]),
       cancellation: this.shapeCancellation(order),
-      shortages: [],
+      shortages,
       refund: this.shapeRefund(order.payment?.refund),
       allowedNextStatuses: ADMIN_TRANSITIONS[order.status as OrderStatus],
     };
@@ -487,15 +800,25 @@ export class OrdersService {
     order: { customerId: string | null; guestAccessTokenHash: string | null } | null,
     buyer: OrderBuyer,
   ): asserts order is NonNullable<typeof order> {
-    if (!order) throw new NotFoundException();
-
-    const allowed = order.customerId
-      ? order.customerId === buyer.userId
-      : matchesGuestAccessToken(
-          buyer.guestToken,
-          order.guestAccessTokenHash,
-        );
-    if (!allowed) throw new NotFoundException();
+    const allowed = order
+      ? order.customerId
+        ? order.customerId === buyer.userId
+        : matchesGuestAccessToken(
+            buyer.guestToken,
+            order.guestAccessTokenHash,
+          )
+      : false;
+    if (!order || !allowed) {
+      // With an expired token every denial answers the same way, whether or
+      // not the order exists, so the response is not an existence oracle.
+      if (buyer.sessionExpired) {
+        throw new UnauthorizedException({
+          code: "SESSION_EXPIRED",
+          message: "Session expired",
+        });
+      }
+      throw new NotFoundException();
+    }
   }
 
   private readonly buyerOrderRelations = {
@@ -529,8 +852,10 @@ export class OrdersService {
     if (!order.cancellationSource || !order.cancelledAt) return null;
     return {
       source: order.cancellationSource,
-      reason: order.cancellationReason,
+      reasonCode: order.cancellationReasonCode,
+      note: order.cancellationNote,
       cancelledAt: order.cancelledAt.toISOString(),
+      cancelledByUserId: order.cancelledByUserId,
     };
   }
 
@@ -539,8 +864,8 @@ export class OrdersService {
     return {
       reference: refund.reference,
       note: refund.note,
-      actorId: refund.actorId,
-      createdAt: refund.createdAt.toISOString(),
+      recordedByUserId: refund.recordedByUserId,
+      recordedAt: refund.recordedAt.toISOString(),
     };
   }
 }
@@ -555,6 +880,13 @@ const ADMIN_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
   expired: [],
   payment_review: [],
 };
+
+const ADMIN_CANCELLABLE_STATUSES: OrderStatus[] = [
+  "pending",
+  "paid",
+  "preparing",
+  "payment_review",
+];
 
 export function isValidAdminTransition(
   from: OrderStatus,

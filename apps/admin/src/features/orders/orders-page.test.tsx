@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, useLocation } from "react-router-dom";
+import { MemoryRouter, RouterProvider, createMemoryRouter, useLocation } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { OrderPageDTO } from "@bymariap/types";
 import { ordersApi } from "@/features/orders/api";
@@ -174,8 +174,27 @@ describe("OrdersPage", () => {
     expect(await screen.findAllByText("Pago no disponible")).toHaveLength(2);
   });
 
+  it.each(["expired", "payment_review"] as const)("restaura y envía el filtro nuevo %s", async (status) => {
+    const user = userEvent.setup();
+    renderPage(`/pedidos?status=${status}`);
+    await screen.findAllByText("María Pérez");
+    expect(screen.getByLabelText("Estado del pedido")).toHaveValue(status);
+    await user.click(screen.getByRole("button", { name: "Aplicar filtros" }));
+    expect(list).toHaveBeenLastCalledWith({ status, page: 1, pageSize: 20 });
+  });
+
+  it.each([
+    ["refund_pending", "Reembolso pendiente"], ["refunded", "Reembolsado"],
+  ] as const)("muestra %s en tabla y tarjeta", async (status, label) => {
+    list.mockResolvedValueOnce({ ...page, items: [{ ...page.items[0], payment: { ...page.items[0].payment!, status } }] });
+    renderPage();
+    expect(await screen.findAllByText(label)).toHaveLength(2);
+  });
+
   it.each([
     ["pending", "Esperando pago"],
+    ["expired", "Vencido"],
+    ["payment_review", "Pago aprobado: revisar inventario"],
     ["paid", "Pagado"],
     ["preparing", "En preparación"],
     ["shipped", "Enviado"],
@@ -184,5 +203,60 @@ describe("OrdersPage", () => {
   ] as const)("traduce el estado %s", (status, label) => {
     render(<OrderStatusBadge status={status} />);
     expect(screen.getByText(label)).toBeInTheDocument();
+  });
+});
+
+describe("OrdersPage url sync", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    list.mockResolvedValue(page);
+  });
+
+  function renderRouter(initialEntries: string[]) {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const router = createMemoryRouter([{ path: "/pedidos", element: <OrdersPage /> }], { initialEntries });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    );
+    return router;
+  }
+
+  it("escribe la búsqueda con replace para no llenar el historial", async () => {
+    const user = userEvent.setup();
+    const router = renderRouter(["/pedidos"]);
+    await screen.findAllByText("BMP-20260823-001");
+
+    await user.type(screen.getByLabelText("Buscar pedidos"), "ana");
+    await waitFor(() => expect(router.state.location.search).toBe("?search=ana"));
+
+    expect(router.state.historyAction).toBe("REPLACE");
+    expect(router.state.historyAction).not.toBe("PUSH");
+  });
+
+  it("resincroniza el borrador cuando la URL cambia externamente y no reescribe la búsqueda", async () => {
+    const router = renderRouter(["/pedidos", "/pedidos?search=ana"]);
+    expect(screen.getByLabelText("Buscar pedidos")).toHaveValue("ana");
+    await act(async () => { await router.navigate(-1); });
+    await waitFor(() => expect(router.state.location.search).toBe(""));
+    await waitFor(() => expect(screen.getByLabelText("Buscar pedidos")).toHaveValue(""));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 600)); });
+
+    expect(router.state.location.search).toBe("");
+    expect(router.state.historyAction).toBe("POP");
+    expect(screen.getByLabelText("Buscar pedidos")).toHaveValue("");
+  });
+
+  it("limpia el input al navegar a /pedidos sin parámetros", async () => {
+    const router = renderRouter(["/pedidos?search=ana"]);
+    expect(screen.getByLabelText("Buscar pedidos")).toHaveValue("ana");
+    await act(async () => { await router.navigate("/pedidos"); });
+
+    await waitFor(() => expect(screen.getByLabelText("Buscar pedidos")).toHaveValue(""));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 600)); });
+    expect(router.state.location.search).toBe("");
+    expect(router.state.historyAction).toBe("PUSH");
+    expect(router.state.historyAction).not.toBe("REPLACE");
   });
 });

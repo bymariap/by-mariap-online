@@ -9,10 +9,13 @@ import { useSearchParams } from "next/navigation";
 import { useQuery } from "@tanstack/react-query";
 import { api, ApiError } from "@/lib/api/client";
 import { endpoints } from "@/lib/api/endpoints";
-import { OrderStatusPill } from "@/components/order-status-pill";
+import { OrderStatusPill, OrderPaymentStatus, OrderReservationStatus } from "@/components/order-status-pill";
 import { Separator } from "@/components/ui/separator";
 import { formatCop, formatDate } from "@/lib/format";
 import { parseWompiReturnParams } from "@/lib/wompi";
+import { ResumePaymentButton } from "@/components/resume-payment-button";
+import { SessionExpiredNotice } from "@/components/session-expired-notice";
+import { apiErrorCode } from "@/lib/api-errors";
 import type { OrderDTO } from "@bymariap/types";
 
 function ConfirmationContent() {
@@ -42,6 +45,18 @@ function ConfirmationContent() {
         </p>
       </div>
     );
+  if (
+    order.isError &&
+    order.error instanceof ApiError &&
+    order.error.status === 401 &&
+    apiErrorCode(order.error) === "SESSION_EXPIRED"
+  ) {
+    return (
+      <div className="container">
+        <SessionExpiredNotice next={`/checkout/confirmacion?${sp.toString()}`} />
+      </div>
+    );
+  }
   if (order.isError) {
     const isNotFound = order.error instanceof ApiError && order.error.status === 404;
 
@@ -90,13 +105,29 @@ function ConfirmationContent() {
     o.status,
   );
   const isPending = o.status === "pending";
+  const isExpired = o.status === "expired";
+  const isReview = o.status === "payment_review";
+  const isRefundPending = o.status === "cancelled" && o.payment?.status === "refund_pending";
+  const isRefunded = o.status === "cancelled" && o.payment?.status === "refunded";
+  const headline = isExpired ? "Orden vencida"
+    : isReview ? (o.payment?.status === "approved" ? "Pago recibido, pedido en revisión" : "Pedido en revisión")
+    : isRefundPending ? "Orden cancelada; reembolso en proceso"
+    : isRefunded ? "Reembolso registrado"
+    : isSuccess ? "¡Gracias por tu compra!"
+    : isPending ? "Procesando tu pago…" : "Pago no completado";
+  const description = isExpired ? "La reserva de tu orden venció. Vuelve a productos para iniciar una nueva compra. No reintentes pagar esta referencia."
+    : isReview ? "Estamos revisando la disponibilidad de tu pedido. No necesitas realizar otro pago."
+    : isRefundPending ? "Tu pedido permanece cancelado. El reembolso está en proceso; no realices otro pago para esta orden."
+    : isRefunded ? "Registramos el reembolso de tu pago. Tu pedido permanece cancelado."
+    : isSuccess ? "Tu pedido está confirmado"
+    : isPending ? "Estamos esperando la confirmación del pago." : "El pago no fue completado.";
 
   return (
     <div className="container py-12 max-w-3xl">
       {/* Header */}
-      <div className="text-center space-y-3 mb-10">
-        {isPending ? (
-          <Schedule className="h-14 w-14 mx-auto text-muted-foreground" />
+      <div className="text-center space-y-3 mb-10" aria-live="polite">
+        {isPending || isExpired || isReview || isRefundPending || isRefunded ? (
+          <Schedule className="h-14 w-14 mx-auto text-muted-foreground" aria-hidden="true" />
         ) : isSuccess ? (
           <CheckCircle
             className="h-14 w-14 mx-auto text-foreground"
@@ -109,20 +140,14 @@ function ConfirmationContent() {
           />
         )}
         <h1 className="t-display text-foreground">
-          {isSuccess
-            ? "¡Gracias por tu compra!"
-            : isPending
-              ? "Procesando tu pago…"
-              : "Pago no completado"}
+          {headline}
         </h1>
         <p className="text-sm font-body text-muted-foreground">
-          {isSuccess
-            ? "Tu pedido está confirmado"
-            : isPending
-              ? "Estamos esperando la confirmación del pago."
-              : "El pago no fue completado."}
+          {description}
         </p>
         <OrderStatusPill status={o.status} />
+        <OrderPaymentStatus payment={o.payment} />
+        {isPending && <OrderReservationStatus reservation={o.reservation} />}
         <p className="text-xs font-body text-muted-foreground">
           Referencia: {o.reference}
         </p>
@@ -193,6 +218,7 @@ function ConfirmationContent() {
 
       {/* CTAs */}
       <div className="flex flex-col sm:flex-row gap-3 justify-center">
+        <ResumePaymentButton order={o} onUnavailable={() => order.refetch()} />
         <Link
           href="/productos"
           className="inline-flex h-12 px-8 items-center justify-center rounded-full bg-primary text-primary-foreground font-body text-sm font-medium hover:opacity-90 transition-opacity"

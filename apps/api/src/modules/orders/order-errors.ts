@@ -4,7 +4,9 @@ import type { InventoryShortageLineDTO } from "@bymariap/types";
 export type OrderErrorCode =
   | "OUT_OF_STOCK"
   | "INVENTORY_INCONSISTENT"
-  | "CART_CHANGED";
+  | "CART_CHANGED"
+  | "ORDER_EXPIRED"
+  | "RESERVATION_INACTIVE";
 
 export interface OrderErrorResponse {
   code: OrderErrorCode;

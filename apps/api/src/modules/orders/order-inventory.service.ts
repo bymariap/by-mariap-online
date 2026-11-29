@@ -22,6 +22,12 @@ type ReservationStatus =
   | "released"
   | "returned";
 
+type ReservationMovementType =
+  | "reservation_created"
+  | "reservation_consumed"
+  | "reservation_released"
+  | "reservation_returned";
+
 interface ProductAllocation {
   productId: string;
   quantity: number;
@@ -70,7 +76,7 @@ export class OrderInventoryService {
       tx,
       orderId,
       reservation,
-      "reserve",
+      "reservation_created",
       (quantity) => -quantity,
       "Stock reserved for order",
       causeKey,
@@ -98,7 +104,7 @@ export class OrderInventoryService {
       orderId,
       "active",
       "consumed",
-      "consume",
+      "reservation_consumed",
       () => 0,
       "Stock reservation consumed",
       causeKey,
@@ -118,7 +124,7 @@ export class OrderInventoryService {
       orderId,
       "active",
       "released",
-      "release",
+      "reservation_released",
       (quantity) => quantity,
       reason,
       causeKey,
@@ -139,7 +145,7 @@ export class OrderInventoryService {
       orderId,
       "consumed",
       "returned",
-      "return",
+      "reservation_returned",
       (quantity) => quantity,
       reason,
       causeKey,
@@ -168,6 +174,7 @@ export class OrderInventoryService {
         orderId,
         status: "consumed",
         expiresAt: null,
+        consumedAt: new Date(),
         items: {
           create: sortedItems.map((item) => ({
             orderItemId: item.orderItemId,
@@ -183,7 +190,7 @@ export class OrderInventoryService {
       tx,
       orderId,
       reservation,
-      "reserve",
+      "reservation_created",
       (quantity) => -quantity,
       "Stock acquired for consumed order",
       causeKey,
@@ -233,7 +240,7 @@ export class OrderInventoryService {
     orderId: string,
     fromStatus: ReservationStatus,
     toStatus: ReservationStatus,
-    movementType: "consume" | "release" | "return",
+    movementType: "reservation_consumed" | "reservation_released" | "reservation_returned",
     delta: (quantity: number) => number,
     reason: string,
     causeKey: string,
@@ -251,9 +258,15 @@ export class OrderInventoryService {
     ]);
     if (!reservation) return null;
 
+    const transitionedAt = new Date();
+    const transitionAudit = this.transitionAuditData(toStatus, transitionedAt, reason);
     const changed = await tx.inventoryReservation.updateMany({
       where: { id: reservation.id, status: fromStatus },
-      data: { status: toStatus, expiresAt: null },
+      data: {
+        status: toStatus,
+        expiresAt: null,
+        ...transitionAudit,
+      },
     });
     if (changed.count !== 1) return null;
 
@@ -261,6 +274,7 @@ export class OrderInventoryService {
       ...reservation,
       status: toStatus,
       expiresAt: null,
+      ...transitionAudit,
     } as ReservationWithItems;
     if (restoresStock) {
       await this.incrementProducts(tx, transitioned.items);
@@ -348,7 +362,7 @@ export class OrderInventoryService {
     tx: Prisma.TransactionClient,
     orderId: string,
     reservation: ReservationWithItems,
-    type: "reserve" | "consume" | "release" | "return",
+    type: ReservationMovementType,
     delta: (quantity: number) => number,
     reason: string,
     causeKey: string,
@@ -452,5 +466,20 @@ export class OrderInventoryService {
 
   private eventKey(causeKey: string, type: string): string {
     return `${causeKey}:event:${type}`;
+  }
+
+  private transitionAuditData(
+    toStatus: ReservationStatus,
+    transitionedAt: Date,
+    reason: string,
+  ) {
+    if (toStatus === "consumed") return { consumedAt: transitionedAt };
+    if (toStatus === "released") {
+      return { releasedAt: transitionedAt, releaseReason: reason };
+    }
+    if (toStatus === "returned") {
+      return { returnedAt: transitionedAt, releaseReason: reason };
+    }
+    return {};
   }
 }

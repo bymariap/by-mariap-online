@@ -11,6 +11,8 @@ import {
   WompiTransaction,
 } from "../src/modules/payments/wompi.client";
 import { PrismaClient } from "@prisma/client";
+import { OrderInventoryService } from "../src/modules/orders/order-inventory.service";
+import { OrderLockService } from "../src/modules/orders/order-lock.service";
 
 describe("Wompi webhook E2E", () => {
   let app: INestApplication;
@@ -72,7 +74,7 @@ describe("Wompi webhook E2E", () => {
 
   function wompiEvent(
     reference: string,
-    status: "APPROVED" | "DECLINED",
+    status: "APPROVED" | "DECLINED" | "VOIDED" | "ERROR",
     txId: string,
     amountInCents: number,
   ) {
@@ -125,7 +127,8 @@ describe("Wompi webhook E2E", () => {
     const product = await prisma.product.findFirstOrThrow({
       where: { status: "published" },
     });
-    const startStock = product.stockQuantity;
+    await prisma.product.update({ where: { id: product.id }, data: { stockQuantity: 2 } });
+    const startStock = 2;
     const zone = await prisma.shippingZone.findFirstOrThrow({
       where: { isPickup: false },
     });
@@ -173,11 +176,20 @@ describe("Wompi webhook E2E", () => {
     // must not choose the order; the API resolves it from the signed tx id.
     approved.body.data.transaction.reference = "BMR-TAMPERED-SAME-AMOUNT";
 
-    // Concurrent duplicate deliveries must share one atomic claim.
-    await Promise.all([
+    // Hold the real event lock until PostgreSQL observes BOTH deliveries waiting.
+    // This proves overlap; a sequential replay cannot satisfy the barrier.
+    const releaseEventLock = await holdEventLock(approved.checksum);
+    const deliveries = Promise.all([
       postWompiEvent(approved).expect(201),
       postWompiEvent(approved).expect(201),
-    ]);
+    ]).then(() => null, (error: unknown) => error);
+    try {
+      await waitForQueuedDeliveries(approved.checksum, 2);
+    } finally {
+      await releaseEventLock();
+      await deliveries;
+    }
+    expect(await deliveries).toBeNull();
 
     // 5. Verify state
     const order = await prisma.order.findUniqueOrThrow({
@@ -201,13 +213,22 @@ describe("Wompi webhook E2E", () => {
       where: { id: product.id },
     });
     expect(afterReplay.stockQuantity).toBe(startStock - 2);
+    expect(await prisma.inventoryMovement.count({ where: { orderId: order.id, type: "reservation_consumed" } })).toBe(1);
+    expect(await prisma.inventoryReservation.count({ where: { orderId: order.id } })).toBe(1);
+    expect(await prisma.inventoryReservation.count({ where: { orderId: order.id, status: "consumed" } })).toBe(1);
+    expect(await prisma.orderEvent.count({ where: { orderId: order.id, type: "inventory.consumed" } })).toBe(1);
+    expect(await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } })).toMatchObject({ status: "approved" });
+    expect(await prisma.webhookLog.findUniqueOrThrow({
+      where: { provider_eventKey: { provider: "wompi", eventKey: approved.checksum } },
+    })).toMatchObject({ processedAt: expect.any(Date) });
   });
 
   it("releases a checkout reservation exactly once when Wompi declines", async () => {
     const product = await prisma.product.findFirstOrThrow({
       where: { status: "published" },
     });
-    const startStock = product.stockQuantity;
+    await prisma.product.update({ where: { id: product.id }, data: { stockQuantity: 2 } });
+    const startStock = 2;
     const zone = await prisma.shippingZone.findFirstOrThrow({
       where: { isPickup: false },
     });
@@ -247,7 +268,7 @@ describe("Wompi webhook E2E", () => {
 
     expect(
       await prisma.order.findUniqueOrThrow({ where: { id: orderId } }),
-    ).toMatchObject({ status: "cancelled" });
+    ).toMatchObject({ status: "cancelled", cancellationSource: "provider", cancellationReasonCode: "payment_declined", cancellationNote: null });
     expect(
       await prisma.payment.findUniqueOrThrow({ where: { orderId } }),
     ).toMatchObject({ status: "declined" });
@@ -266,9 +287,249 @@ describe("Wompi webhook E2E", () => {
     ).toMatchObject({ stockQuantity: startStock });
     expect(
       await prisma.inventoryMovement.count({
-        where: { orderId, type: "release" },
+        where: { orderId, type: "reservation_released" },
       }),
     ).toBe(1);
+  });
+
+  async function holdEventLock(checksum: string): Promise<() => Promise<void>> {
+    let signalLocked!: () => void;
+    let release!: () => void;
+    const locked = new Promise<void>((resolve) => { signalLocked = resolve; });
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    const transaction = prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`
+        WITH event_lock AS (
+          SELECT pg_advisory_xact_lock(hashtext('wompi'), hashtext(${checksum}))
+        )
+        SELECT 1::int AS "acquired" FROM event_lock
+      `;
+      signalLocked();
+      await released;
+    }, { timeout: 10_000 });
+    await Promise.race([locked, transaction]);
+    return async () => {
+      release();
+      await transaction;
+    };
+  }
+
+  async function waitForQueuedDeliveries(checksum: string, expected: number) {
+    const deadline = Date.now() + 3_000;
+    let waiting = 0;
+    do {
+      const [row] = await prisma.$queryRaw<Array<{ waiting: number }>>`
+        SELECT count(*)::int AS waiting
+        FROM pg_locks
+        WHERE locktype = 'advisory' AND NOT granted
+          AND classid = hashtext('wompi')::oid
+          AND objid = hashtext(${checksum})::oid
+          AND objsubid = 2
+      `;
+      waiting = row.waiting;
+      if (waiting === expected) return;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    } while (Date.now() < deadline);
+    throw new Error(`Expected ${expected} concurrent Wompi deliveries waiting on the event lock; observed ${waiting}`);
+  }
+
+  async function checkoutFixture(itemCount = 1) {
+    const products = await Promise.all(Array.from({ length: itemCount }, (_, index) => {
+      const slug = `webhook-${Date.now()}-${index}-${Math.random().toString(36).slice(2)}`;
+      return prisma.product.create({ data: {
+        name: slug, slug, description: "Webhook fixture",
+        priceCop: 10000, stockQuantity: 1, status: "published",
+      } });
+    }));
+    const zone = await prisma.shippingZone.findFirstOrThrow();
+    const agent = request.agent(app.getHttpServer());
+    for (const product of products) {
+      await agent.post("/store/cart/items").send({ productId: product.id, quantity: 1 }).expect(201);
+    }
+    const response = await agent.post("/store/orders").send({
+      shippingZoneId: zone.id, shippingAddress: { fullName: "Late payment", phone: "3001112222", address: "Calle 1", city: "Medellín" },
+      guestEmail: "late@guest.com", guestPhone: "3001112222",
+    }).expect(201);
+    return { products, order: await prisma.order.findUniqueOrThrow({ where: { id: response.body.id } }) };
+  }
+
+  async function endReservation(orderId: string, source: "system" | "admin") {
+    await prisma.$transaction(async (tx) => {
+      await app.get(OrderLockService).lock(tx, orderId);
+      await app.get(OrderInventoryService).releaseActive(tx, orderId, `Test ${source}`, `test:${orderId}:${source}`);
+      await tx.order.update({ where: { id: orderId }, data: {
+        status: source === "system" ? "expired" : "cancelled",
+        cancellationSource: source, cancellationReasonCode: `test_${source}`, cancellationNote: null, cancelledAt: new Date(),
+      } });
+      await tx.payment.update({ where: { orderId }, data: { status: source === "system" ? "expired" : "cancelled" } });
+    });
+  }
+
+  it.each(["DECLINED", "VOIDED", "ERROR"] as const)("records causal release and cancellation once for %s", async (status) => {
+    const { products: [product], order } = await checkoutFixture();
+    const event = wompiEvent(order.reference, status, `${order.id}-${status}`, order.total * 100);
+    await Promise.all([postWompiEvent(event).expect(201), postWompiEvent(event).expect(201)]);
+    expect(await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).toMatchObject({
+      status: "cancelled", cancellationSource: "provider", cancellationReasonCode: `payment_${status.toLowerCase()}`, cancellationNote: null, cancelledAt: expect.any(Date),
+    });
+    expect(await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } })).toMatchObject({ status: status.toLowerCase() });
+    expect(await prisma.product.findUniqueOrThrow({ where: { id: product.id } })).toMatchObject({ stockQuantity: 1 });
+    const movements = await prisma.inventoryMovement.findMany({ where: { orderId: order.id, type: "reservation_released" } });
+    expect(movements).toHaveLength(1);
+    expect(movements[0]).toMatchObject({ delta: 1, idempotencyKey: expect.stringContaining(`webhook:wompi:${event.checksum}:`) });
+    const events = await prisma.orderEvent.findMany({ where: { orderId: order.id, type: "inventory.released" } });
+    expect(events).toHaveLength(1);
+    expect(events[0].idempotencyKey).toBe(`webhook:wompi:${event.checksum}:event:inventory.released`);
+  });
+
+  it.each([
+    ["expired", true], ["expired", false], ["provider", true], ["provider", false],
+  ] as const)("reconciles late APPROVED after %s with stock available=%s", async (source, available) => {
+    const { products: [product], order } = await checkoutFixture();
+    if (source === "expired") await endReservation(order.id, "system");
+    else await postWompiEvent(wompiEvent(order.reference, "DECLINED", `${order.id}-decline`, order.total * 100)).expect(201);
+    if (!available) await prisma.product.update({ where: { id: product.id }, data: { stockQuantity: 0 } });
+    const approved = wompiEvent(order.reference, "APPROVED", `${order.id}-approved`, order.total * 100);
+    await Promise.all([postWompiEvent(approved).expect(201), postWompiEvent(approved).expect(201)]);
+    expect(await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).toMatchObject({ status: available ? "paid" : "payment_review" });
+    expect(await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } })).toMatchObject({ status: "approved" });
+    expect(await prisma.product.findUniqueOrThrow({ where: { id: product.id } })).toMatchObject({ stockQuantity: 0 });
+    expect(await prisma.inventoryReservation.count({ where: { orderId: order.id, status: "consumed" } })).toBe(available ? 1 : 0);
+    expect(await prisma.inventoryMovement.count({ where: { orderId: order.id, type: "reservation_created" } })).toBe(available ? 2 : 1);
+    if (!available) await prisma.product.update({ where: { id: product.id }, data: { stockQuantity: 3 } });
+    await postWompiEvent(wompiEvent(order.reference, "APPROVED", `${order.id}-another-approval`, order.total * 100)).expect(201);
+    await postWompiEvent(wompiEvent(order.reference, "ERROR", `${order.id}-later-error`, order.total * 100)).expect(201);
+    expect(await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).toMatchObject({ status: available ? "paid" : "payment_review" });
+    expect(await prisma.product.findUniqueOrThrow({ where: { id: product.id } })).toMatchObject({ stockQuantity: available ? 0 : 3 });
+    expect(await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } })).toMatchObject({ status: "approved" });
+  });
+
+  it("leaves admin-cancelled inventory exact and protects refund_pending/refunded from later webhooks", async () => {
+    const { products: [product], order } = await checkoutFixture();
+    await endReservation(order.id, "admin");
+    const before = await prisma.inventoryReservation.findMany({ where: { orderId: order.id } });
+    await postWompiEvent(wompiEvent(order.reference, "APPROVED", `${order.id}-approved`, order.total * 100)).expect(201);
+    expect(await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } })).toMatchObject({ status: "refund_pending" });
+    for (const paymentStatus of ["refund_pending", "refunded"] as const) {
+      await prisma.payment.update({ where: { orderId: order.id }, data: { status: paymentStatus } });
+      await postWompiEvent(wompiEvent(order.reference, "DECLINED", `${order.id}-${paymentStatus}-decline`, order.total * 100)).expect(201);
+      await postWompiEvent(wompiEvent(order.reference, "APPROVED", `${order.id}-${paymentStatus}-approval`, order.total * 100)).expect(201);
+      expect(await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } })).toMatchObject({ status: paymentStatus });
+    }
+    expect(await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).toMatchObject({ status: "cancelled", cancellationSource: "admin", cancellationReasonCode: "test_admin" });
+    expect(await prisma.inventoryReservation.findMany({ where: { orderId: order.id } })).toEqual(before);
+    expect(await prisma.product.findUniqueOrThrow({ where: { id: product.id } })).toMatchObject({ stockQuantity: 1 });
+    expect(await prisma.inventoryMovement.count({ where: { orderId: order.id } })).toBe(2);
+  });
+
+  it("rolls back the first product decrement when the second product loses its CAS after preflight", async () => {
+    const { products, order } = await checkoutFixture(2);
+    await endReservation(order.id, "system");
+    const [first, second] = products.sort((a, b) => a.id.localeCompare(b.id));
+    const inventoryService = app.get(OrderInventoryService);
+    const getShortages = inventoryService.getShortages.bind(inventoryService);
+    let reads = 0;
+    let firstStockDuringFailure: number | undefined;
+    const race = jest.spyOn(inventoryService, "getShortages").mockImplementation(async (tx, items) => {
+      const shortages = await getShortages(tx, items);
+      if (++reads === 1) {
+        expect(shortages).toEqual([]);
+        // Commit a competing sale after the real preflight read, before the CAS loop.
+        await prisma.product.update({ where: { id: second.id }, data: { stockQuantity: { decrement: 1 } } });
+      } else {
+        firstStockDuringFailure = (await tx.product.findUniqueOrThrow({ where: { id: first.id } })).stockQuantity;
+      }
+      return shortages;
+    });
+    const approved = wompiEvent(order.reference, "APPROVED", `${order.id}-racing`, order.total * 100);
+    try { await postWompiEvent(approved).expect(201); } finally { race.mockRestore(); }
+    expect(firstStockDuringFailure).toBe(0);
+    expect(await prisma.product.findUniqueOrThrow({ where: { id: first.id } })).toMatchObject({ stockQuantity: 1 });
+    expect(await prisma.product.findUniqueOrThrow({ where: { id: second.id } })).toMatchObject({ stockQuantity: 0 });
+    expect(await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).toMatchObject({ status: "payment_review" });
+    expect(await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } })).toMatchObject({ status: "approved" });
+    expect(await prisma.inventoryReservation.count({ where: { orderId: order.id } })).toBe(1);
+    expect(await prisma.inventoryMovement.count({ where: { orderId: order.id } })).toBe(4);
+    expect(await prisma.orderEvent.count({ where: { orderId: order.id, type: "inventory.acquired" } })).toBe(0);
+    expect(await prisma.webhookLog.findUniqueOrThrow({ where: { provider_eventKey: { provider: "wompi", eventKey: approved.checksum } } })).toMatchObject({ processedAt: expect.any(Date) });
+  });
+
+  it("rolls back inventory and the event log on unexpected errors so the same webhook can retry", async () => {
+    const { products: [product], order } = await checkoutFixture();
+    const inventoryService = app.get(OrderInventoryService);
+    const consume = inventoryService.consumeActive.bind(inventoryService);
+    const failure = jest.spyOn(inventoryService, "consumeActive").mockImplementationOnce(async (...args) => {
+      await consume(...args);
+      throw new Error("Injected error after inventory transition");
+    });
+    const approved = wompiEvent(order.reference, "APPROVED", `${order.id}-retryable`, order.total * 100);
+    try { await postWompiEvent(approved).expect(500); } finally { failure.mockRestore(); }
+    expect(await prisma.webhookLog.findUnique({ where: { provider_eventKey: { provider: "wompi", eventKey: approved.checksum } } })).toBeNull();
+    expect(await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).toMatchObject({ status: "pending" });
+    expect(await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } })).toMatchObject({ status: "pending" });
+    expect(await prisma.inventoryReservation.findFirstOrThrow({ where: { orderId: order.id } })).toMatchObject({ status: "active" });
+    expect(await prisma.inventoryMovement.count({ where: { orderId: order.id, type: "reservation_consumed" } })).toBe(0);
+    await postWompiEvent(approved).expect(201);
+    expect(await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).toMatchObject({ status: "paid" });
+    expect(await prisma.product.findUniqueOrThrow({ where: { id: product.id } })).toMatchObject({ stockQuantity: 0 });
+    expect(await prisma.inventoryMovement.count({ where: { orderId: order.id, type: "reservation_consumed" } })).toBe(1);
+  });
+
+  it("records and acknowledges webhooks for an unknown reference or a mismatched amount/currency", async () => {
+    const { order } = await checkoutFixture();
+    const unknown = wompiEvent("BMR-DOES-NOT-EXIST", "APPROVED", `${order.id}-unknown`, 1000);
+    await postWompiEvent(unknown).expect(201);
+    const amount = wompiEvent(order.reference, "APPROVED", `${order.id}-amount`, order.total * 100 + 1);
+    await postWompiEvent(amount).expect(201);
+    const currency = wompiEvent(order.reference, "APPROVED", `${order.id}-currency`, order.total * 100);
+    providerTransactions.set(`${order.id}-currency`, { ...providerTransactions.get(`${order.id}-currency`)!, currency: "USD" });
+    await postWompiEvent(currency).expect(201);
+    for (const [event, reason] of [[unknown, "UNKNOWN_REFERENCE"], [amount, "AMOUNT_MISMATCH"], [currency, "CURRENCY_MISMATCH"]] as const) {
+      expect(await prisma.webhookLog.findUniqueOrThrow({ where: { provider_eventKey: { provider: "wompi", eventKey: event.checksum } } })).toMatchObject({ processedAt: expect.any(Date), rejectionReason: reason });
+    }
+    // A redelivery of an already rejected event is idempotent.
+    await postWompiEvent(amount).expect(201);
+    expect(await prisma.webhookLog.count({ where: { eventKey: amount.checksum } })).toBe(1);
+    expect(await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).toMatchObject({ status: "pending" });
+    expect(await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } })).toMatchObject({ status: "pending" });
+  });
+
+  it("keeps a failing provider lookup retryable without persisting the event", async () => {
+    const { order } = await checkoutFixture();
+    const event = wompiEvent(order.reference, "APPROVED", `${order.id}-lookup`, order.total * 100);
+    providerTransactions.delete(`${order.id}-lookup`);
+    await postWompiEvent(event).expect(500);
+    expect(await prisma.webhookLog.findUnique({ where: { provider_eventKey: { provider: "wompi", eventKey: event.checksum } } })).toBeNull();
+  });
+
+  it("records OrderEvents for a late approval after admin cancellation and for approved transitions, once per event", async () => {
+    const { order: cancelled } = await checkoutFixture();
+    await endReservation(cancelled.id, "admin");
+    await prisma.payment.update({ where: { orderId: cancelled.id }, data: { providerTxId: "tx_previous" } });
+    const late = wompiEvent(cancelled.reference, "APPROVED", `${cancelled.id}-late`, cancelled.total * 100);
+    await postWompiEvent(late).expect(201);
+    await postWompiEvent(late).expect(201);
+    expect(await prisma.payment.findUniqueOrThrow({ where: { orderId: cancelled.id } })).toMatchObject({ status: "refund_pending", providerTxId: `${cancelled.id}-late` });
+    const lateEvents = await prisma.orderEvent.findMany({ where: { orderId: cancelled.id, type: "payment.late_approval" } });
+    expect(lateEvents).toHaveLength(1);
+    expect(lateEvents[0]).toMatchObject({
+      idempotencyKey: `webhook:wompi:${late.checksum}:event:payment.late_approval`,
+      previousStatus: "cancelled",
+      nextStatus: "cancelled",
+      metadata: { providerTxId: `${cancelled.id}-late`, previousProviderTxId: "tx_previous", previousPaymentStatus: "cancelled", paymentStatus: "refund_pending" },
+    });
+
+    const { order: pending } = await checkoutFixture();
+    const approved = wompiEvent(pending.reference, "APPROVED", `${pending.id}-approved`, pending.total * 100);
+    await postWompiEvent(approved).expect(201);
+    const events = await prisma.orderEvent.findMany({ where: { orderId: pending.id, type: "payment.approved" } });
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      idempotencyKey: `webhook:wompi:${approved.checksum}:event:payment.approved`,
+      previousStatus: "pending",
+      nextStatus: "paid",
+      metadata: { providerTxId: `${pending.id}-approved`, previousPaymentStatus: "pending" },
+    });
   });
 
   it("webhook with invalid checksum returns 401", async () => {

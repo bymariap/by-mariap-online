@@ -39,6 +39,9 @@ export class JwtAuthGuard implements CanActivate {
         return true;
       } catch {
         if (!isPublic) throw new UnauthorizedException();
+        // Anonymous for everything else; buyer order reads use this flag to
+        // tell the client to refresh instead of answering a misleading 404.
+        req.authExpired = true;
       }
     } else if (!isPublic) {
       throw new UnauthorizedException();

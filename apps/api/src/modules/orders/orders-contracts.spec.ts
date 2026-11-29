@@ -9,6 +9,18 @@ import type {
 } from "@bymariap/types";
 
 describe("shared order contracts", () => {
+  it.each(["expired", "payment_review"] as const)(
+    "models %s as a terminal admin lifecycle state without fulfillment transitions",
+    (status) => {
+      const detail: Pick<OrderAdminDTO, "status" | "allowedNextStatuses"> = {
+        status,
+        allowedNextStatuses: [],
+      };
+
+      expect(detail).toEqual({ status, allowedNextStatuses: [] });
+    },
+  );
+
   it("keeps admin list rows compact and payment data sanitized", () => {
     const payment: PaymentSummaryDTO = {
       provider: "wompi",
@@ -59,6 +71,7 @@ describe("shared order contracts", () => {
     } as Pick<OrderAdminDTO, "payment" | "allowedNextStatuses">;
 
     expect(detail.payment).not.toHaveProperty("rawPayload");
+    expect(detail.payment).not.toHaveProperty("idempotencyKey");
   });
 
   it("models reservation, cancellation, shortages, and refund evidence without internal payloads", () => {
@@ -68,8 +81,10 @@ describe("shared order contracts", () => {
     };
     const cancellation: OrderCancellationSummaryDTO = {
       source: "provider",
-      reason: "Payment was cancelled",
+      reasonCode: "payment_declined",
+      note: null,
       cancelledAt: "2026-09-01T12:01:00.000Z",
+      cancelledByUserId: null,
     };
     const shortages: InventoryShortageLineDTO[] = [
       {
@@ -83,8 +98,8 @@ describe("shared order contracts", () => {
     const refund: PaymentRefundSummaryDTO = {
       reference: "refund-1",
       note: "Customer request",
-      actorId: "admin-1",
-      createdAt: "2026-09-01T12:02:00.000Z",
+      recordedByUserId: "admin-1",
+      recordedAt: "2026-09-01T12:02:00.000Z",
     };
     const detail: Pick<
       OrderAdminDTO,
@@ -106,6 +121,7 @@ describe("shared order contracts", () => {
 
     expect(detail.reservation).toEqual(reservation);
     expect(detail.cancellation).not.toHaveProperty("rawPayload");
+    expect(detail.cancellation).not.toHaveProperty("idempotencyKey");
     expect(detail.shortages[0]).toEqual({
       productId: "product-1",
       productName: "Serum",
@@ -114,5 +130,6 @@ describe("shared order contracts", () => {
       missing: 2,
     });
     expect(detail.refund).not.toHaveProperty("rawPayload");
+    expect(detail.refund).not.toHaveProperty("idempotencyKey");
   });
 });
