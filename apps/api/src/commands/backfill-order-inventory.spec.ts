@@ -66,8 +66,11 @@ describe("inventory cutover on disposable PostgreSQL", () => {
     expect(await backfillOrderInventory(prisma, { mode: "apply", now })).toMatchObject({ consumed: 1, unknown: 0 });
     expect(await prisma.product.findUnique({ where: { id: product.id } })).toMatchObject({ stockQuantity: 5 });
     const reservation = await prisma.inventoryReservation.findFirst({ include: { items: true } });
-    expect(reservation).toMatchObject({ status: "consumed", expiresAt: null, items: [{ orderItemId: order.items[0].id, productId: product.id, quantity: 2 }] });
+    expect(reservation).toMatchObject({ status: "consumed", expiresAt: null, consumedAt: now, items: [{ orderItemId: order.items[0].id, productId: product.id, quantity: 2 }] });
     expect(await prisma.inventoryMovement.count()).toBe(0);
+    const firstApply = await snapshot();
+    expect(await backfillOrderInventory(prisma, { mode: "apply", now: new Date(now.getTime() + 60_000) })).toMatchObject({ skipped: 1, consumed: 0 });
+    expect(await snapshot()).toEqual(firstApply);
   });
 
   it.each(["2026-09-01T11:29:59Z", "2026-09-01T11:30:00Z"])("expires old/boundary pending %s without stock restoration", async (date) => {
@@ -88,7 +91,7 @@ describe("inventory cutover on disposable PostgreSQL", () => {
     expect(state.products[0].stockQuantity).toBe(3);
     expect(state.reservations[0]).toMatchObject({ status: "active", expiresAt: new Date("2026-09-01T12:15:00Z") });
     expect(state.movements).toHaveLength(1);
-    expect(state.movements[0]).toMatchObject({ type: "reserve", quantity: 2, delta: -2 });
+    expect(state.movements[0]).toMatchObject({ type: "reservation_created", quantity: 2, delta: -2 });
     expect(await backfillOrderInventory(prisma, { mode: "apply", now })).toMatchObject({ skipped: 1, reserved: 0 });
     expect(await snapshot()).toEqual(state);
   });
@@ -166,7 +169,7 @@ describe("inventory cutover on disposable PostgreSQL", () => {
     const { product } = await fixture("paid");
     const service = new ProductsService(prisma as PrismaService);
     const controller = new ProductsController(service);
-    const dto = { stockQuantity: 8, name: "Renamed" };
+    const dto = { stockQuantity: 8, expectedStockQuantity: 5, name: "Renamed" };
     await controller.update(product.id, dto, { id: actorId } as any);
     expect(await prisma.inventoryMovement.findFirst()).toMatchObject({
       orderId: null, orderItemId: null, reservationId: null, type: "manual_adjustment",
@@ -175,7 +178,7 @@ describe("inventory cutover on disposable PostgreSQL", () => {
     expect(await prisma.product.findUnique({ where: { id: product.id } })).toMatchObject({
       stockQuantity: 8, name: "Renamed", slug: product.slug, priceCop: 100,
     });
-    await controller.update(product.id, dto, { id: actorId } as any);
+    await controller.update(product.id, { ...dto, expectedStockQuantity: 8 }, { id: actorId } as any);
     expect(await prisma.inventoryMovement.count()).toBe(1);
   });
 
@@ -184,7 +187,7 @@ describe("inventory cutover on disposable PostgreSQL", () => {
     const category = await prisma.category.create({ data: { name: "Original", slug: randomUUID() } });
     await prisma.productCategory.create({ data: { productId: product.id, categoryId: category.id } });
     const service = new ProductsService(prisma as PrismaService);
-    await expect(service.update(product.id, { stockQuantity: 8, name: "Changed", categoryIds: [] }, "missing-user")).rejects.toMatchObject({ code: "P2003" });
+    await expect(service.update(product.id, { stockQuantity: 8, expectedStockQuantity: 5, name: "Changed", categoryIds: [] }, "missing-user")).rejects.toMatchObject({ code: "P2003" });
     expect(await prisma.product.findUnique({ where: { id: product.id } })).toMatchObject({ stockQuantity: 5, name: product.name });
     expect(await prisma.productCategory.count({ where: { productId: product.id } })).toBe(1);
     expect(await prisma.inventoryMovement.count()).toBe(0);
@@ -203,7 +206,7 @@ describe("inventory cutover on disposable PostgreSQL", () => {
       await release;
     });
     await locked;
-    const second = new ProductsService(prisma as PrismaService).update(product.id, { stockQuantity: 8 }, actorId);
+    const second = new ProductsService(prisma as PrismaService).update(product.id, { stockQuantity: 8, expectedStockQuantity: 2 }, actorId);
     // Observe a real lock wait, not a timing assumption.
     try {
       const deadline = Date.now() + 3000;

@@ -63,15 +63,17 @@ export interface OrderReservationSummaryDTO {
 
 export interface OrderCancellationSummaryDTO {
   source: CancellationSource;
-  reason: string | null;
+  reasonCode: string | null;
+  note: string | null;
   cancelledAt: string;
+  cancelledByUserId: string | null;
 }
 
 export interface PaymentRefundSummaryDTO {
   reference: string;
   note: string | null;
-  actorId: string | null;
-  createdAt: string;
+  recordedByUserId: string | null;
+  recordedAt: string;
 }
 
 export interface CartItemDTO {

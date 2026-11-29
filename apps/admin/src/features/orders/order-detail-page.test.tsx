@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Fragment, StrictMode } from "react";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { OrderAdminDTO, OrderStatus, PaymentStatus } from "@bymariap/types";
 import { ApiError } from "@/lib/api";
@@ -186,6 +186,63 @@ describe("OrderDetailPage", () => {
     expect(screen.queryByText(/\d{1,2} de agosto.*cancelado/i)).not.toBeInTheDocument();
   });
 
+  it("muestra los registros de cancelación y reembolso del pedido", async () => {
+    getOrder.mockResolvedValueOnce({
+      ...order,
+      status: "cancelled",
+      allowedNextStatuses: [],
+      payment: { ...order.payment!, status: "refunded" },
+      cancellation: { source: "admin", reasonCode: "stock_issue", note: "Lote dañado", cancelledAt: "2026-08-24T15:00:00.000Z", cancelledByUserId: "user-77" },
+      refund: { reference: "REF-9001", note: "Transferencia manual", recordedByUserId: "user-88", recordedAt: "2026-08-25T15:00:00.000Z" },
+    });
+    renderPage();
+    const cancellation = await screen.findByRole("region", { name: "Cancelación" });
+    expect(within(cancellation).getByText("Administración")).toBeInTheDocument();
+    expect(within(cancellation).getByText("Problema de inventario")).toBeInTheDocument();
+    expect(within(cancellation).getByText("Lote dañado")).toBeInTheDocument();
+    expect(within(cancellation).getByText("user-77")).toBeInTheDocument();
+    expect(within(cancellation).getByText(/^24\/08\/2026/)).toBeInTheDocument();
+    const refund = screen.getByRole("region", { name: "Reembolso" });
+    expect(within(refund).getByText("REF-9001")).toBeInTheDocument();
+    expect(within(refund).getByText("Transferencia manual")).toBeInTheDocument();
+    expect(within(refund).getByText("user-88")).toBeInTheDocument();
+    expect(within(refund).getByText(/^25\/08\/2026/)).toBeInTheDocument();
+  });
+
+  it("muestra cancelación por vencimiento sin actor ni reembolso", async () => {
+    getOrder.mockResolvedValueOnce({
+      ...order,
+      status: "cancelled",
+      allowedNextStatuses: [],
+      cancellation: { source: "system", reasonCode: "reservation_timeout", note: null, cancelledAt: "2026-08-24T15:00:00.000Z", cancelledByUserId: null },
+    });
+    renderPage();
+    const cancellation = await screen.findByRole("region", { name: "Cancelación" });
+    expect(within(cancellation).getByText("Vencimiento de la reserva")).toBeInTheDocument();
+    expect(within(cancellation).queryByText("Cancelado por")).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Reembolso" })).not.toBeInTheDocument();
+  });
+
+  it.each([["payment_voided", "Pago anulado"], ["payment_error", "Error en el pago"]])("traduce el motivo %s", async (reasonCode, label) => {
+    getOrder.mockResolvedValueOnce({
+      ...order,
+      status: "cancelled",
+      allowedNextStatuses: [],
+      cancellation: { source: "provider", reasonCode, note: null, cancelledAt: "2026-08-24T15:00:00.000Z", cancelledByUserId: null },
+    });
+    renderPage();
+    const cancellation = await screen.findByRole("region", { name: "Cancelación" });
+    expect(within(cancellation).getByText("Proveedor de pago")).toBeInTheDocument();
+    expect(within(cancellation).getByText(label)).toBeInTheDocument();
+  });
+
+  it("no muestra bloques de cancelación ni reembolso si no hay datos", async () => {
+    renderPage();
+    await screen.findByText("Pedido BMP-20260823-001");
+    expect(screen.queryByRole("region", { name: "Cancelación" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Reembolso" })).not.toBeInTheDocument();
+  });
+
   it("ofrece únicamente la acción de entrega autorizada", async () => {
     getOrder.mockResolvedValueOnce({ ...order, status: "shipped", allowedNextStatuses: ["delivered"] });
     renderPage();
@@ -283,8 +340,8 @@ describe("OrderDetailPage", () => {
     expect(await screen.findByText("Pago aprobado: revisar inventario")).toBeInTheDocument();
     expect(screen.getAllByText("Vestido Aura").length).toBeGreaterThan(0);
     expect(screen.getByText("Blusa Sol")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Ver producto Vestido Aura" })).toHaveAttribute("href", "/products/product-1");
-    expect(screen.getByRole("link", { name: "Ver producto Vestido Aura" })).toHaveAttribute("target", "_blank");
+    expect(screen.getByRole("link", { name: "Actualizar inventario Vestido Aura" })).toHaveAttribute("href", "/products/product-1");
+    expect(screen.getByRole("link", { name: "Actualizar inventario Vestido Aura" })).toHaveAttribute("target", "_blank");
     expect(screen.getByRole("button", { name: "Asignar inventario y continuar" })).toBeInTheDocument();
   });
 
@@ -376,7 +433,7 @@ describe("OrderDetailPage", () => {
     });
   });
 
-  it("mantiene todas las líneas del conflicto, bloquea reenvíos y recarga sin optimismo", async () => {
+  it("mantiene todas las líneas del conflicto real aunque falle el refetch, bloquea reenvíos y recarga sin optimismo", async () => {
     const user = userEvent.setup();
     const shortages = [
       { productId: "p-a", productName: "Vestido nuevo", required: 4, available: 1, missing: 3 },
@@ -392,8 +449,8 @@ describe("OrderDetailPage", () => {
     await user.click(button);
     expect(button).toBeDisabled();
     expect(screen.getByText("Pago aprobado: revisar inventario")).toBeInTheDocument();
-    getOrder.mockResolvedValue({ ...review, shortages });
-    reject(new ApiError(409, { code: "INVENTORY_SHORTAGE", shortages }, "shortage"));
+    getOrder.mockRejectedValueOnce(new Error("refetch failed"));
+    reject(new ApiError(409, { code: "INVENTORY_SHORTAGE", details: { shortages } }, "shortage"));
     const retry = await screen.findByRole("button", { name: "Volver a verificar y continuar" });
     await waitFor(() => expect(retry).toBeEnabled());
     expect(getOrder).toHaveBeenCalledTimes(2);
@@ -418,6 +475,30 @@ describe("OrderDetailPage", () => {
     await user.click(retry);
     expect(await screen.findByRole("button", { name: "Marcar en preparación" })).toBeInTheDocument();
     expect(allocate).toHaveBeenCalledWith("order-1");
+  });
+
+  it("no arrastra los faltantes de un conflicto al navegar a otro pedido", async () => {
+    const user = userEvent.setup();
+    const review = { ...order, status: "payment_review" as const, allowedNextStatuses: [] };
+    getOrder.mockResolvedValueOnce(review)
+      .mockRejectedValueOnce(new Error("refetch failed"))
+      .mockResolvedValueOnce({ ...review, id: "order-2", reference: "SECOND", shortages: [] });
+    vi.mocked(ordersApi.allocateInventory).mockRejectedValueOnce(new ApiError(409, {
+      code: "INVENTORY_SHORTAGE",
+      details: { shortages: [{ productId: "p-old", productName: "Faltante anterior", required: 2, available: 0, missing: 2 }] },
+    }, "shortage"));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(<QueryClientProvider client={client}><MemoryRouter initialEntries={["/pedidos/order-1"]}>
+      <Link to="/pedidos/order-2">Otro pedido</Link>
+      <Routes><Route path="/pedidos/:id" element={<OrderDetailPage />} /></Routes>
+    </MemoryRouter></QueryClientProvider>);
+    await user.click(await screen.findByRole("button", { name: "Asignar inventario y continuar" }));
+    await screen.findByRole("region", { name: "Faltante anterior" });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Volver a verificar y continuar" })).toBeEnabled());
+    await user.click(screen.getByRole("link", { name: "Otro pedido" }));
+    await screen.findByRole("heading", { name: "Pedido SECOND" });
+    expect(screen.queryByRole("region", { name: "Faltante anterior" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Asignar inventario y continuar" })).toBeEnabled();
   });
 
   it.each([

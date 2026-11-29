@@ -1,6 +1,5 @@
 import {
   IsEmail,
-  IsNotEmpty,
   IsObject,
   IsOptional,
   IsString,

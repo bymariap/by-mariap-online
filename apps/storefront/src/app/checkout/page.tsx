@@ -11,10 +11,7 @@ import { api, ApiError } from "@/lib/api/client";
 import { endpoints } from "@/lib/api/endpoints";
 import { useCart } from "@/lib/cart/hooks";
 import { useMe } from "@/lib/auth/hooks";
-import {
-  buildStorefrontReturnUrl,
-  buildWompiRedirectUrl,
-} from "@/lib/wompi";
+import { redirectToWompi } from "@/lib/payments";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Separator } from "@/components/ui/separator";
@@ -85,19 +82,6 @@ export default function CheckoutPage() {
   );
   const shippingCost = selectedZone?.priceCop ?? 0;
   const total = (cart.data?.subtotal ?? 0) + shippingCost;
-
-  function redirectToWompi(intent: PaymentIntentDTO, reference: string) {
-    if (
-      !intent || intent.reference !== reference || intent.currency !== "COP" ||
-      !Number.isSafeInteger(intent.amountInCents) || intent.amountInCents <= 0 ||
-      !intent.publicKey?.trim() || !intent.integritySignature?.trim()
-    ) {
-      throw new Error("No pudimos validar el enlace de pago. Vuelve a consultar tu pedido.");
-    }
-    const siteUrl = process.env.NEXT_PUBLIC_SITE_URL ?? window.location.origin;
-    const redirectUrl = buildStorefrontReturnUrl(siteUrl, reference);
-    window.location.href = buildWompiRedirectUrl(intent, redirectUrl);
-  }
 
   function handleOrderStatus(order: OrderDTO, reference: string) {
     if (order.status === "expired") {

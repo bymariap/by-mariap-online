@@ -69,7 +69,7 @@ export async function backfillOrderInventory(
           // Historical fulfillment already affected the legacy stock. Record
           // ownership only; no reserve/consume stock delta can be reconstructed.
           await tx.inventoryReservation.create({ data: {
-            orderId: id, status: "consumed", expiresAt: null, items: { create: items },
+            orderId: id, status: "consumed", expiresAt: null, consumedAt: now, items: { create: items },
           } });
           classification = "consumed";
         } else if (order.status === "cancelled") {

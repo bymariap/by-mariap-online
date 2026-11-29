@@ -3,6 +3,7 @@ import {
   ConflictException,
   Injectable,
   NotFoundException,
+  UnauthorizedException,
 } from "@nestjs/common";
 import { randomUUID } from "crypto";
 import { Prisma } from "@prisma/client";
@@ -32,6 +33,8 @@ import { RecordRefundDto } from "./dto/record-refund.dto";
 export interface OrderBuyer {
   userId?: string;
   guestToken?: string;
+  /** The request carried an invalid or expired access token. */
+  sessionExpired?: boolean;
 }
 
 @Injectable()
@@ -289,8 +292,10 @@ export class OrdersService {
         shippingAddress: true,
         shippingMethod: true,
         cancellationSource: true,
-        cancellationReason: true,
+        cancellationReasonCode: true,
+        cancellationNote: true,
         cancelledAt: true,
+        cancelledByUserId: true,
         createdAt: true,
         updatedAt: true,
         items: {
@@ -317,8 +322,8 @@ export class OrdersService {
               select: {
                 reference: true,
                 note: true,
-                actorId: true,
-                createdAt: true,
+                recordedByUserId: true,
+                recordedAt: true,
               },
             },
           },
@@ -488,6 +493,8 @@ export class OrdersService {
 
       const causeKey = `admin-cancel:${id}`;
       const reason = `Administrative cancellation: ${dto.reasonCode}`;
+      const cancellationNote = dto.note?.trim() || null;
+      const cancelledAt = new Date();
       if (order.status === "pending") {
         await this.inventory.releaseActive(tx, id, reason, causeKey);
       } else if (order.status === "paid" || order.status === "preparing") {
@@ -507,9 +514,10 @@ export class OrdersService {
         data: {
           status: "cancelled",
           cancellationSource: "admin",
-          cancellationReason: dto.reasonCode,
-          cancelledById: actorId,
-          cancelledAt: new Date(),
+          cancellationReasonCode: dto.reasonCode,
+          cancellationNote,
+          cancelledByUserId: actorId,
+          cancelledAt,
         },
       });
       if (cancelled.count !== 1) {
@@ -530,7 +538,7 @@ export class OrdersService {
             metadata: {
               source: "admin",
               reasonCode: dto.reasonCode,
-              note: dto.note?.trim() || null,
+              note: cancellationNote,
             },
           },
         ],
@@ -585,8 +593,8 @@ export class OrdersService {
           paymentId: order.payment.id,
           reference: dto.refundReference,
           note: dto.note,
-          actorId,
-          createdAt: now,
+          recordedByUserId: actorId,
+          recordedAt: now,
         },
       });
       await tx.payment.update({
@@ -792,15 +800,25 @@ export class OrdersService {
     order: { customerId: string | null; guestAccessTokenHash: string | null } | null,
     buyer: OrderBuyer,
   ): asserts order is NonNullable<typeof order> {
-    if (!order) throw new NotFoundException();
-
-    const allowed = order.customerId
-      ? order.customerId === buyer.userId
-      : matchesGuestAccessToken(
-          buyer.guestToken,
-          order.guestAccessTokenHash,
-        );
-    if (!allowed) throw new NotFoundException();
+    const allowed = order
+      ? order.customerId
+        ? order.customerId === buyer.userId
+        : matchesGuestAccessToken(
+            buyer.guestToken,
+            order.guestAccessTokenHash,
+          )
+      : false;
+    if (!order || !allowed) {
+      // With an expired token every denial answers the same way, whether or
+      // not the order exists, so the response is not an existence oracle.
+      if (buyer.sessionExpired) {
+        throw new UnauthorizedException({
+          code: "SESSION_EXPIRED",
+          message: "Session expired",
+        });
+      }
+      throw new NotFoundException();
+    }
   }
 
   private readonly buyerOrderRelations = {
@@ -834,8 +852,10 @@ export class OrdersService {
     if (!order.cancellationSource || !order.cancelledAt) return null;
     return {
       source: order.cancellationSource,
-      reason: order.cancellationReason,
+      reasonCode: order.cancellationReasonCode,
+      note: order.cancellationNote,
       cancelledAt: order.cancelledAt.toISOString(),
+      cancelledByUserId: order.cancelledByUserId,
     };
   }
 
@@ -844,8 +864,8 @@ export class OrdersService {
     return {
       reference: refund.reference,
       note: refund.note,
-      actorId: refund.actorId,
-      createdAt: refund.createdAt.toISOString(),
+      recordedByUserId: refund.recordedByUserId,
+      recordedAt: refund.recordedAt.toISOString(),
     };
   }
 }

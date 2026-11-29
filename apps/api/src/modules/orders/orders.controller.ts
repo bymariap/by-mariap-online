@@ -56,6 +56,7 @@ export class OrdersController {
     return this.svc.findByReference(reference, {
       userId: user?.id,
       guestToken: readGuestToken(req),
+      sessionExpired: (req as any).authExpired === true,
     });
   }
 

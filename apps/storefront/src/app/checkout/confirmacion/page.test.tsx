@@ -5,8 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import ConfirmationPage from "./page";
 import type { OrderDTO, PaymentStatus } from "@bymariap/types";
 
-const { apiGet, ApiError } = vi.hoisted(() => ({
+const { apiGet, apiPost, ApiError } = vi.hoisted(() => ({
   apiGet: vi.fn(),
+  apiPost: vi.fn(),
   ApiError: class ApiError extends Error {
     constructor(public status: number, public body: unknown, message: string) {
       super(message);
@@ -21,7 +22,7 @@ vi.mock("next/navigation", () => ({
   useSearchParams: () => searchParams,
 }));
 vi.mock("@/lib/api/client", () => ({
-  api: { get: apiGet },
+  api: { get: apiGet, post: apiPost },
   ApiError,
 }));
 
@@ -116,6 +117,59 @@ describe("ConfirmationPage", () => {
     expect(await screen.findByText(/no pudimos encontrar un pedido asociado/i)).toBeInTheDocument();
     expect(screen.queryByText("Producto privado")).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: /volver a productos/i })).toHaveAttribute("href", "/productos");
+  });
+
+  it("pide iniciar sesión, con retorno a la misma URL, cuando la sesión expiró", async () => {
+    apiGet.mockRejectedValue(new ApiError(401, { code: "SESSION_EXPIRED" }, "Unauthorized"));
+    renderPage();
+
+    expect(await screen.findByText("Tu sesión expiró. Inicia sesión para ver tu pedido.")).toBeInTheDocument();
+    expect(screen.queryByText(/no encontramos tu pedido/i)).not.toBeInTheDocument();
+    const link = screen.getByRole("link", { name: /inicia sesión/i });
+    expect(link).toHaveAttribute(
+      "href",
+      `/login?next=${encodeURIComponent("/checkout/confirmacion?orderRef=ORDER-123&id=transaction-123&env=test")}`,
+    );
+  });
+
+  it("ofrece completar el pago de un pedido pendiente con reserva vigente", async () => {
+    apiGet.mockResolvedValue({
+      ...pendingOrder,
+      payment: payment("pending"),
+      reservation: { status: "active", expiresAt: new Date(Date.now() + 600_000).toISOString() },
+    });
+    renderPage();
+
+    expect(await screen.findByRole("button", { name: /completar pago/i })).toBeEnabled();
+  });
+
+  it("no ofrece completar el pago cuando el pedido ya no está pendiente o la reserva venció", async () => {
+    apiGet.mockResolvedValue({
+      ...pendingOrder,
+      status: "expired",
+      payment: payment("pending"),
+      reservation: { status: "released", expiresAt: new Date(Date.now() + 600_000).toISOString() },
+    });
+    renderPage();
+
+    await screen.findByRole("heading", { name: "Orden vencida" });
+    expect(screen.queryByRole("button", { name: /completar pago/i })).not.toBeInTheDocument();
+  });
+
+  it("vuelve a consultar el pedido cuando el pago ya no está disponible", async () => {
+    apiGet.mockResolvedValueOnce({
+      ...pendingOrder,
+      payment: payment("pending"),
+      reservation: { status: "active", expiresAt: new Date(Date.now() + 600_000).toISOString() },
+    }).mockResolvedValue({ ...pendingOrder, status: "expired", payment: payment("pending"), reservation: null });
+    apiPost.mockRejectedValue(new ApiError(409, { code: "ORDER_EXPIRED" }, "Conflict"));
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(await screen.findByRole("button", { name: /completar pago/i }));
+
+    expect(await screen.findByRole("heading", { name: "Orden vencida" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /completar pago/i })).not.toBeInTheDocument();
   });
 
   it("permite reintentar un error temporal de consulta", async () => {

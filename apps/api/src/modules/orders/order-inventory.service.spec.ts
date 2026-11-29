@@ -18,6 +18,10 @@ const EXPIRES_AT = new Date("2026-09-01T12:30:00.000Z");
 
 type ReservationWithItems = InventoryReservation & {
   items: InventoryReservationItem[];
+  consumedAt: Date | null;
+  releasedAt: Date | null;
+  returnedAt: Date | null;
+  releaseReason: string | null;
 };
 
 interface InventoryState {
@@ -124,6 +128,10 @@ function createHarness(
             orderId: data.orderId,
             status: data.status,
             expiresAt: data.expiresAt ?? null,
+            consumedAt: data.consumedAt ?? null,
+            releasedAt: data.releasedAt ?? null,
+            returnedAt: data.returnedAt ?? null,
+            releaseReason: data.releaseReason ?? null,
             createdAt: NOW,
             updatedAt: NOW,
             items: [],
@@ -163,6 +171,10 @@ function createHarness(
           if (!row) return { count: 0 };
           row.status = data.status;
           if (data.expiresAt !== undefined) row.expiresAt = data.expiresAt;
+          if (data.consumedAt !== undefined) row.consumedAt = data.consumedAt;
+          if (data.releasedAt !== undefined) row.releasedAt = data.releasedAt;
+          if (data.returnedAt !== undefined) row.returnedAt = data.returnedAt;
+          if (data.releaseReason !== undefined) row.releaseReason = data.releaseReason;
           row.updatedAt = NOW;
           return { count: 1 };
         }),
@@ -270,6 +282,14 @@ async function captureInventoryError(
 describe("OrderInventoryService", () => {
   const service = new OrderInventoryService();
 
+  beforeEach(() => {
+    jest.useFakeTimers().setSystemTime(NOW);
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
   it("reserves every line and decrements sellable stock", async () => {
     const harness = createHarness(
       [product("product-b", "Body Oil", 4), product("product-a", "Serum", 5)],
@@ -294,14 +314,18 @@ describe("OrderInventoryService", () => {
       orderId: "order-1",
       status: "active",
       expiresAt: EXPIRES_AT,
+      consumedAt: null,
+      releasedAt: null,
+      returnedAt: null,
+      releaseReason: null,
       items: [
         { orderItemId: "line-a", productId: "product-a", quantity: 3 },
         { orderItemId: "line-b", productId: "product-b", quantity: 2 },
       ],
     });
     expect(harness.state.movements).toMatchObject([
-      { productId: "product-a", type: "reserve", quantity: 3, delta: -3 },
-      { productId: "product-b", type: "reserve", quantity: 2, delta: -2 },
+      { productId: "product-a", type: "reservation_created", quantity: 3, delta: -3 },
+      { productId: "product-b", type: "reservation_created", quantity: 2, delta: -2 },
     ]);
   });
 
@@ -455,12 +479,16 @@ describe("OrderInventoryService", () => {
     expect(harness.state.reservations[0]).toMatchObject({
       status: "consumed",
       expiresAt: null,
+      consumedAt: NOW,
+      releasedAt: null,
+      returnedAt: null,
+      releaseReason: null,
     });
     expect(harness.state.products.map((row) => row.stockQuantity)).toEqual(
       stockAfterReserve,
     );
     expect(
-      harness.state.movements.filter((row) => row.type === "consume"),
+      harness.state.movements.filter((row) => row.type === "reservation_consumed"),
     ).toMatchObject([
       { productId: "product-a", quantity: 2, delta: 0 },
       { productId: "product-b", quantity: 1, delta: 0 },
@@ -505,12 +533,17 @@ describe("OrderInventoryService", () => {
     );
 
     expect(harness.state.reservations[0].status).toBe("released");
+    expect(harness.state.reservations[0]).toMatchObject({
+      releasedAt: NOW,
+      returnedAt: null,
+      releaseReason: "Payment window expired",
+    });
     expect(harness.state.products.map((row) => row.stockQuantity)).toEqual([
       5, 4,
     ]);
     expect(harness.state.movements).toHaveLength(movementCount);
     expect(
-      harness.state.movements.filter((row) => row.type === "release"),
+      harness.state.movements.filter((row) => row.type === "reservation_released"),
     ).toMatchObject([
       { productId: "product-a", quantity: 2, delta: 2 },
       { productId: "product-b", quantity: 1, delta: 1 },
@@ -554,12 +587,18 @@ describe("OrderInventoryService", () => {
     );
 
     expect(harness.state.reservations[0].status).toBe("returned");
+    expect(harness.state.reservations[0]).toMatchObject({
+      consumedAt: NOW,
+      releasedAt: null,
+      returnedAt: NOW,
+      releaseReason: "Approved refund",
+    });
     expect(harness.state.products.map((row) => row.stockQuantity)).toEqual([
       5, 4,
     ]);
     expect(harness.state.movements).toHaveLength(movementCount);
     expect(
-      harness.state.movements.filter((row) => row.type === "return"),
+      harness.state.movements.filter((row) => row.type === "reservation_returned"),
     ).toMatchObject([
       { productId: "product-a", delta: 2, actorId: "admin-1" },
       { productId: "product-b", delta: 1, actorId: "admin-1" },
@@ -587,10 +626,14 @@ describe("OrderInventoryService", () => {
     expect(harness.state.reservations[0]).toMatchObject({
       status: "consumed",
       expiresAt: null,
+      consumedAt: NOW,
+      releasedAt: null,
+      returnedAt: null,
+      releaseReason: null,
     });
     expect(harness.state.movements).toMatchObject([
-      { productId: "product-a", type: "reserve", delta: -2 },
-      { productId: "product-b", type: "reserve", delta: -1 },
+      { productId: "product-a", type: "reservation_created", delta: -2 },
+      { productId: "product-b", type: "reservation_created", delta: -1 },
     ]);
   });
 

@@ -14,6 +14,7 @@ import {
   WompiTransaction,
 } from "../src/modules/payments/wompi.client";
 import { startTestDb } from "./helpers/db";
+import { PrismaService } from "../src/prisma/prisma.service";
 
 describe("Order admin authorization and state ownership E2E", () => {
   let app: INestApplication;
@@ -210,8 +211,19 @@ describe("Order admin authorization and state ownership E2E", () => {
     expect(await prisma.inventoryMovement.count({ where: { orderId: order.id } })).toBe(0);
     expect(await prisma.orderEvent.count({ where: { orderId: order.id } })).toBe(0);
 
-    await prisma.product.update({ where: { id: products[0].id }, data: { stockQuantity: 3 } });
-    await prisma.product.update({ where: { id: products[1].id }, data: { stockQuantity: 4 } });
+    // The normal product editor API, including products:write and audit actor,
+    // must integrate with review allocation; a direct Prisma restock misses it.
+    await writer.patch(`/admin/products/${products[0].id}`).send({ stockQuantity: 3, expectedStockQuantity: 1 }).expect(403);
+    const editor = request.agent(app.getHttpServer());
+    await login(editor, wildcardEmail);
+    await editor.patch(`/admin/products/${products[0].id}`).send({ stockQuantity: 3, expectedStockQuantity: 1 }).expect(200);
+    await editor.patch(`/admin/products/${products[1].id}`).send({ stockQuantity: 4, expectedStockQuantity: 0 }).expect(200);
+    const actor = await prisma.user.findUniqueOrThrow({ where: { email: wildcardEmail } });
+    expect(await prisma.inventoryMovement.findMany({ where: { productId: { in: products.map(p => p.id) }, type: "manual_adjustment" }, orderBy: { delta: "asc" } }))
+      .toEqual([
+        expect.objectContaining({ orderId: null, delta: 2, actorId: actor.id }),
+        expect.objectContaining({ orderId: null, delta: 4, actorId: actor.id }),
+      ]);
     const allocated = await writer.post(path).expect(201);
     expect(allocated.body).toMatchObject({ status: "paid", payment: { status: "approved" } });
     expect(await Promise.all(products.map((product) => prisma.product.findUniqueOrThrow({ where: { id: product.id } }))))
@@ -354,8 +366,8 @@ describe("Order admin authorization and state ownership E2E", () => {
       expect(result.body).toMatchObject({ status: "cancelled", payment: { status: "cancelled" } });
       expect(await prisma.order.findUniqueOrThrow({ where: { id: order.id } }))
         .toMatchObject({
-          status: "cancelled", cancellationSource: "admin", cancellationReason: "other",
-          cancelledById: actor.id, cancelledAt: expect.any(Date),
+          status: "cancelled", cancellationSource: "admin", cancellationReasonCode: "other",
+          cancellationNote: "Requested by phone", cancelledByUserId: actor.id, cancelledAt: expect.any(Date),
         });
       expect(await prisma.orderEvent.findFirstOrThrow({
         where: { orderId: order.id, type: "order.cancelled" },
@@ -412,7 +424,7 @@ describe("Order admin authorization and state ownership E2E", () => {
       const response = await agent.post(`/admin/orders/${order.id}/cancel`)
         .send({ reasonCode: "fraud_risk" }).expect(409);
       expect(response.body.code).toBe("CANCELLATION_NOT_ALLOWED");
-      expect(await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).toMatchObject({ status, cancelledById: null });
+      expect(await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).toMatchObject({ status, cancelledByUserId: null });
       expect(await prisma.orderEvent.count({ where: { orderId: order.id, type: "order.cancelled" } })).toBe(0);
     },
   );
@@ -446,7 +458,7 @@ describe("Order admin authorization and state ownership E2E", () => {
         .toMatchObject({ status: firstActor === "admin" ? "released" : "returned" });
       const movements = await prisma.inventoryMovement.findMany({ where: { orderId: order.id } });
       expect(movements.filter((movement) => movement.delta > 0)).toEqual([
-        expect.objectContaining({ type: firstActor === "admin" ? "release" : "return", delta: 2 }),
+        expect.objectContaining({ type: firstActor === "admin" ? "reservation_released" : "reservation_returned", delta: 2 }),
       ]);
       expect(movements.reduce((sum, movement) => sum + movement.delta, 0)).toBe(0);
       expect(new Set(movements.map((movement) => movement.idempotencyKey)).size).toBe(movements.length);
@@ -477,7 +489,7 @@ describe("Order admin authorization and state ownership E2E", () => {
     expect(response.body).toMatchObject({ status: "cancelled", payment: { status: "refunded" } });
     const actor = await prisma.user.findUniqueOrThrow({ where: { email: refundRecorderEmail } });
     expect(await prisma.paymentRefund.findUniqueOrThrow({ where: { paymentId: (await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } })).id } }))
-      .toMatchObject({ reference: "BANK-REF-42", note: "Bank portal confirmation", actorId: actor.id, createdAt: expect.any(Date) });
+      .toMatchObject({ reference: "BANK-REF-42", note: "Bank portal confirmation", recordedByUserId: actor.id, recordedAt: expect.any(Date) });
     expect(await recorder.post(path).send(body).expect(409)).toMatchObject({ body: { code: "REFUND_ALREADY_RECORDED" } });
     expect(await prisma.paymentRefund.count({ where: { payment: { orderId: order.id } } })).toBe(1);
     expect(await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).toMatchObject({ status: "cancelled" });
@@ -524,6 +536,27 @@ describe("Order admin authorization and state ownership E2E", () => {
     expect(await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } })).toMatchObject({ status: "refunded" });
   });
 
+  it("rejects stale fulfillment after cancellation commits first without undoing its return", async () => {
+    const order = await createOrder("preparing");
+    const actor = await prisma.user.findUniqueOrThrow({ where: { email: cancellerEmail } });
+    const orders = app.get(OrdersService);
+    const database = app.get(PrismaService);
+    const original = database.order.findUnique.bind(database.order);
+    const staleRead = jest.spyOn(database.order as any, "findUnique").mockImplementationOnce(async (args: any) => {
+      const stale = await original(args);
+      await orders.cancelAdmin(order.id, { reasonCode: "customer_request" }, actor.id);
+      return stale;
+    });
+    try {
+      await expect(orders.updateStatus(order.id, "shipped")).rejects.toMatchObject({ status: 409 });
+    } finally { staleRead.mockRestore(); }
+    expect(await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).toMatchObject({ status: "cancelled", cancellationSource: "admin" });
+    expect(await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } })).toMatchObject({ status: "refund_pending" });
+    expect(await prisma.product.findUniqueOrThrow({ where: { id: order.items[0].productId } })).toMatchObject({ stockQuantity: 3 });
+    expect(await prisma.inventoryMovement.findMany({ where: { orderId: order.id, delta: { gt: 0 } } }))
+      .toEqual([expect.objectContaining({ type: "reservation_returned", delta: 2 })]);
+  });
+
   it("rolls back cancellation when fulfillment ships the order after the locked reread", async () => {
     const order = await createOrder("preparing");
     const actor = await prisma.user.findUniqueOrThrow({ where: { email: cancellerEmail } });
@@ -544,7 +577,7 @@ describe("Order admin authorization and state ownership E2E", () => {
     expect(await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } })).toMatchObject({ status: "approved" });
     expect(await prisma.product.findUniqueOrThrow({ where: { id: order.items[0].productId } })).toMatchObject({ stockQuantity: 1 });
     expect(await prisma.inventoryReservation.findFirstOrThrow({ where: { orderId: order.id } })).toMatchObject({ status: "consumed" });
-    expect(await prisma.inventoryMovement.count({ where: { orderId: order.id, type: "return" } })).toBe(0);
+    expect(await prisma.inventoryMovement.count({ where: { orderId: order.id, type: "reservation_returned" } })).toBe(0);
     expect(await prisma.orderEvent.count({ where: { orderId: order.id, type: { in: ["order.cancelled", "inventory.returned"] } } })).toBe(0);
   });
 

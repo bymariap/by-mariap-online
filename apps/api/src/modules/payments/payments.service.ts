@@ -1,20 +1,27 @@
 import {
   BadRequestException,
   Injectable,
-  NotFoundException,
+  Logger,
   UnauthorizedException,
 } from "@nestjs/common";
 import { PrismaService } from "../../prisma/prisma.service";
 import { WompiClient } from "./wompi.client";
 import { computeEventSignature } from "./wompi.crypto";
 import { OrderBuyer, OrdersService } from "../orders/orders.service";
-import { PaymentStatus, Prisma } from "@prisma/client";
+import { OrderStatus, PaymentStatus, Prisma } from "@prisma/client";
 import { OrderInventoryService } from "../orders/order-inventory.service";
 import { OrderLockService } from "../orders/order-lock.service";
 import { OrderInventoryError } from "../orders/order-errors";
 
+type WebhookRejectionReason =
+  | "UNKNOWN_REFERENCE"
+  | "AMOUNT_MISMATCH"
+  | "CURRENCY_MISMATCH";
+
 @Injectable()
 export class PaymentsService {
+  private readonly logger = new Logger(PaymentsService.name);
+
   constructor(
     private prisma: PrismaService,
     private wompi: WompiClient,
@@ -131,7 +138,8 @@ export class PaymentsService {
         select: { id: true },
       });
       if (!orderMatch) {
-        throw new NotFoundException("Order not found for reference");
+        await this.rejectEvent(db, providedChecksum, "UNKNOWN_REFERENCE", tx.id);
+        return;
       }
 
       await this.orderLock.lock(db, orderMatch.id);
@@ -139,14 +147,18 @@ export class PaymentsService {
         where: { id: orderMatch.id },
         include: { items: true, payment: true, reservations: true },
       });
-      if (!order) throw new NotFoundException("Order not found for reference");
+      if (!order) {
+        await this.rejectEvent(db, providedChecksum, "UNKNOWN_REFERENCE", tx.id);
+        return;
+      }
 
-      const amountMatches = Number(tx.amount_in_cents) === order.total * 100;
-      const currencyMatches = tx.currency === "COP";
-      if (!amountMatches || !currencyMatches) {
-        throw new BadRequestException(
-          "Transaction amount or currency does not match order",
-        );
+      if (Number(tx.amount_in_cents) !== order.total * 100) {
+        await this.rejectEvent(db, providedChecksum, "AMOUNT_MISMATCH", tx.id);
+        return;
+      }
+      if (tx.currency !== "COP") {
+        await this.rejectEvent(db, providedChecksum, "CURRENCY_MISMATCH", tx.id);
+        return;
       }
 
       const causeKey = `webhook:wompi:${providedChecksum}`;
@@ -157,13 +169,14 @@ export class PaymentsService {
           order.status === "pending" &&
           !SETTLED_PAYMENT_STATUSES.includes(order.payment?.status as PaymentStatus)
         ) {
-          const reason = `Payment ${wompiStatus.toLowerCase()}`;
+          const reason = REJECTED_WOMPI_CANCELLATION_REASON[wompiStatus];
           const cancelled = await db.order.updateMany({
             where: { id: order.id, status: "pending" },
             data: {
               status: "cancelled",
               cancellationSource: "provider",
-              cancellationReason: reason,
+              cancellationReasonCode: reason,
+              cancellationNote: null,
               cancelledAt: new Date(),
             },
           });
@@ -198,6 +211,23 @@ export class PaymentsService {
     });
   }
 
+  // Deterministic rejections never succeed on retry: persist the event as
+  // processed with its reason so Wompi gets a 2xx and redeliveries short-circuit.
+  private async rejectEvent(
+    db: Prisma.TransactionClient,
+    eventKey: string,
+    rejectionReason: WebhookRejectionReason,
+    providerTxId: string,
+  ): Promise<void> {
+    this.logger.warn(
+      `Wompi webhook rejected: ${rejectionReason} (transaction ${providerTxId})`,
+    );
+    await db.webhookLog.update({
+      where: { provider_eventKey: { provider: "wompi", eventKey } },
+      data: { processedAt: new Date(), rejectionReason },
+    });
+  }
+
   private async reconcileApproved(
     db: Prisma.TransactionClient,
     order: Prisma.OrderGetPayload<{
@@ -207,6 +237,11 @@ export class PaymentsService {
     rawPayload: Prisma.InputJsonValue,
     causeKey: string,
   ): Promise<void> {
+    const paymentTrace = {
+      providerTxId,
+      previousProviderTxId: order.payment?.providerTxId ?? null,
+      previousPaymentStatus: order.payment?.status ?? null,
+    };
     if (
       order.payment?.status === "refund_pending" ||
       order.payment?.status === "refunded"
@@ -218,12 +253,17 @@ export class PaymentsService {
         where: { orderId: order.id },
         data: { status: "refund_pending", providerTxId, rawPayload },
       });
+      await this.recordOrderEvent(db, order, "payment.late_approval", causeKey, order.status, {
+        ...paymentTrace,
+        paymentStatus: "refund_pending",
+      });
       return;
     }
     // In particular, approved + payment_review is already reconciled: a later
     // delivery must not acquire newly available stock without an admin decision.
     if (order.payment?.status === "approved") return;
 
+    let nextOrderStatus: OrderStatus = order.status;
     if (order.status === "pending") {
       const hasActiveReservation = order.reservations.some(
         (reservation) => reservation.status === "active",
@@ -235,6 +275,7 @@ export class PaymentsService {
         where: { id: order.id, status: "pending" },
         data: { status: consumed ? "paid" : "payment_review" },
       });
+      nextOrderStatus = consumed ? "paid" : "payment_review";
     } else if (
       order.status === "expired" ||
       (order.status === "cancelled" && order.cancellationSource === "provider")
@@ -269,11 +310,36 @@ export class PaymentsService {
         where: { id: order.id, status: order.status },
         data: { status: acquired ? "paid" : "payment_review" },
       });
+      nextOrderStatus = acquired ? "paid" : "payment_review";
     }
 
     await db.payment.update({
       where: { orderId: order.id },
       data: { status: "approved", providerTxId, rawPayload },
+    });
+    await this.recordOrderEvent(db, order, "payment.approved", causeKey, nextOrderStatus, paymentTrace);
+  }
+
+  private async recordOrderEvent(
+    db: Prisma.TransactionClient,
+    order: { id: string; status: OrderStatus },
+    type: string,
+    causeKey: string,
+    nextStatus: OrderStatus,
+    metadata: Prisma.InputJsonObject,
+  ): Promise<void> {
+    await db.orderEvent.createMany({
+      data: [
+        {
+          orderId: order.id,
+          idempotencyKey: `${causeKey}:event:${type}`,
+          type,
+          previousStatus: order.status,
+          nextStatus,
+          metadata,
+        },
+      ],
+      skipDuplicates: true,
     });
   }
 }
@@ -289,6 +355,12 @@ const REJECTED_WOMPI_PAYMENT_STATUS = {
   VOIDED: "voided",
   ERROR: "error",
 } as const satisfies Record<string, PaymentStatus>;
+
+const REJECTED_WOMPI_CANCELLATION_REASON = {
+  DECLINED: "payment_declined",
+  VOIDED: "payment_voided",
+  ERROR: "payment_error",
+} as const satisfies Record<keyof typeof REJECTED_WOMPI_PAYMENT_STATUS, string>;
 
 function isRejectedWompiStatus(
   status: string,
