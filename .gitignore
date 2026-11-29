@@ -22,3 +22,6 @@ out/
 .claude/
 .superpowers/
 .playwright-mcp/
+
+# Local Git worktrees
+.worktrees/

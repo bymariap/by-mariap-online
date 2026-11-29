@@ -1,9 +1,12 @@
 import {
+  BadRequestException,
   ConflictException,
   Injectable,
   NotFoundException,
+  UnauthorizedException,
 } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
+import { randomUUID } from "crypto";
 import { PrismaService } from "../../prisma/prisma.service";
 import { CreateProductDto } from "./dto/create-product.dto";
 import { UpdateProductDto } from "./dto/update-product.dto";
@@ -85,13 +88,33 @@ export class ProductsService {
     }
   }
 
-  async update(id: string, dto: UpdateProductDto) {
+  async update(id: string, dto: UpdateProductDto, actorId?: string) {
+    if (dto.stockQuantity !== undefined && !actorId) {
+      throw new UnauthorizedException("Stock adjustments require an authenticated actor");
+    }
+    if (dto.stockQuantity !== undefined && dto.expectedStockQuantity === undefined) {
+      throw new BadRequestException("expectedStockQuantity is required when stockQuantity is sent");
+    }
     try {
       return await this.prisma.$transaction(async (tx) => {
+        let delta = 0;
+        if (dto.stockQuantity !== undefined) {
+          await tx.$queryRaw`SELECT id FROM "Product" WHERE id = ${id} FOR UPDATE`;
+          const current = await tx.product.findUnique({ where: { id } });
+          if (!current) throw new NotFoundException();
+          if (current.stockQuantity !== dto.expectedStockQuantity) {
+            throw new ConflictException({
+              code: "STOCK_CHANGED",
+              currentStockQuantity: current.stockQuantity,
+            });
+          }
+          delta = dto.stockQuantity - current.stockQuantity;
+        }
         if (dto.categoryIds) {
           await tx.productCategory.deleteMany({ where: { productId: id } });
         }
         const { categoryIds, ...rest } = dto;
+        delete rest.expectedStockQuantity; // concurrency token, not a column
         const row = await tx.product.update({
           where: { id },
           data: {
@@ -104,6 +127,14 @@ export class ProductsService {
           },
           include: INCLUDE,
         });
+        if (delta !== 0) {
+          await tx.inventoryMovement.create({ data: {
+            productId: id, orderId: null, type: "manual_adjustment",
+            quantity: Math.abs(delta), delta, actorId,
+            reason: "Admin product stock adjustment",
+            idempotencyKey: `manual-adjustment:${randomUUID()}`,
+          } });
+        }
         return shape(row);
       });
     } catch (e: any) {

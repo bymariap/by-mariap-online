@@ -1,3 +1,5 @@
+import { endpoints } from "./endpoints";
+
 const BASE = process.env.NEXT_PUBLIC_API_BASE_URL!;
 
 export class ApiError extends Error {
@@ -18,10 +20,30 @@ async function safe(res: Response): Promise<unknown> {
   }
 }
 
+let refreshInFlight: Promise<boolean> | null = null;
+
+/**
+ * Single-flight session refresh. The API rotates the refresh cookie, so
+ * concurrent 401s must share one call or the loser would invalidate the winner.
+ */
+function refreshSession(): Promise<boolean> {
+  refreshInFlight ??= fetch(`${BASE}${endpoints.authRefresh}`, {
+    method: "POST",
+    credentials: "include",
+  })
+    .then((res) => res.ok)
+    .catch(() => false)
+    .finally(() => {
+      refreshInFlight = null;
+    });
+  return refreshInFlight;
+}
+
 async function request<T>(
   method: string,
   path: string,
   body?: unknown,
+  retried = false,
 ): Promise<T> {
   const res = await fetch(`${BASE}${path}`, {
     method,
@@ -33,6 +55,11 @@ async function request<T>(
 
   if (!res.ok) {
     const data = await safe(res);
+    if (res.status === 401 && !retried && !path.startsWith("/auth/")) {
+      if (await refreshSession()) {
+        return request<T>(method, path, body, true);
+      }
+    }
     throw new ApiError(
       res.status,
       data,

@@ -5,6 +5,7 @@ import { z } from "zod";
 import { useNavigate, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
+import { ApiError } from "@/lib/api";
 import { productsApi } from "./api";
 import { categoriesApi } from "@/features/categories/api";
 import { Button } from "@/components/ui/button";
@@ -56,6 +57,7 @@ export function ProductFormPage() {
     },
   });
   const [uploading, setUploading] = useState(false);
+  const [stockConflict, setStockConflict] = useState<string | null>(null);
 
   useEffect(() => {
     if (prod.data) {
@@ -74,17 +76,38 @@ export function ProductFormPage() {
 
   const save = useMutation({
     mutationFn: (values: FormValues) => {
-      const payload = { ...values };
-      return isEdit
-        ? productsApi.update(id!, payload)
-        : productsApi.create(payload);
+      if (!isEdit) return productsApi.create(values);
+      const loadedStock = prod.data?.stockQuantity;
+      if (values.stockQuantity === loadedStock) {
+        // Stock untouched: omit it so concurrent reservations cannot conflict.
+        const rest: Partial<FormValues> = { ...values };
+        delete rest.stockQuantity;
+        return productsApi.update(id!, rest);
+      }
+      // Stock edited: the API rejects the save if it moved since the form loaded.
+      return productsApi.update(id!, {
+        ...values,
+        expectedStockQuantity: loadedStock,
+      });
     },
+    onMutate: () => setStockConflict(null),
     onSuccess: () => {
       toast.success("Guardado");
       qc.invalidateQueries({ queryKey: ["products"] });
       nav("/products");
     },
-    onError: (e: any) => toast.error(e?.message ?? "Error al guardar"),
+    onError: (e: any) => {
+      const body = e instanceof ApiError ? (e.body as any) : null;
+      if (e instanceof ApiError && e.status === 409 && body?.code === "STOCK_CHANGED") {
+        const msg = `El stock cambió mientras editabas (ahora hay ${body.currentStockQuantity}). Revisa el valor y vuelve a guardar.`;
+        setStockConflict(msg);
+        toast.error(msg);
+        // Reload so the form shows the current stock instead of overwriting it.
+        qc.invalidateQueries({ queryKey: ["products", id] });
+        return;
+      }
+      toast.error(e?.message ?? "Error al guardar");
+    },
   });
 
   return (
@@ -119,6 +142,12 @@ export function ProductFormPage() {
           <Input type="number" min={0} {...form.register("stockQuantity")} />
         </Field>
       </div>
+
+      {stockConflict && (
+        <p role="alert" className="text-sm text-destructive">
+          {stockConflict}
+        </p>
+      )}
 
       <Field label="Estado">
         <Select {...form.register("status")}>

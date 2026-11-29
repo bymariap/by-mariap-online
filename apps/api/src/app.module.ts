@@ -1,6 +1,7 @@
 import { Module } from "@nestjs/common";
 import { APP_GUARD } from "@nestjs/core";
 import { ConfigModule } from "@nestjs/config";
+import { ScheduleModule } from "@nestjs/schedule";
 import { JwtModule } from "@nestjs/jwt";
 import { PrismaModule } from "./prisma/prisma.module";
 import { AuthModule } from "./modules/auth/auth.module";
@@ -23,6 +24,7 @@ import { UploadsModule } from "./modules/uploads/uploads.module";
 @Module({
   imports: [
     ConfigModule.forRoot({ isGlobal: true }),
+    ScheduleModule.forRoot(),
     JwtModule.register({ global: true }),
     PrismaModule,
     AuthModule,
@@ -41,9 +43,8 @@ import { UploadsModule } from "./modules/uploads/uploads.module";
     UploadsModule,
   ],
   providers: [
-    // TEMP: rutas sin protección para pruebas locales. Revertir antes de commitear.
-    // { provide: APP_GUARD, useClass: JwtAuthGuard },
-    // { provide: APP_GUARD, useClass: PermissionsGuard },
+    { provide: APP_GUARD, useClass: JwtAuthGuard },
+    { provide: APP_GUARD, useClass: PermissionsGuard },
   ],
 })
 export class AppModule {}

@@ -9,6 +9,8 @@ import {
   Query,
 } from "@nestjs/common";
 import { Public } from "../../common/decorators/public.decorator";
+import { CurrentUser } from "../../common/decorators/current-user.decorator";
+import type { AuthUser } from "../../common/types/auth-user";
 import { RequirePermissions } from "../../common/decorators/require-permissions.decorator";
 import { ProductsService } from "./products.service";
 import { CreateProductDto } from "./dto/create-product.dto";
@@ -51,8 +53,8 @@ export class ProductsController {
 
   @Patch("admin/products/:id")
   @RequirePermissions("products:write")
-  update(@Param("id") id: string, @Body() dto: UpdateProductDto) {
-    return this.svc.update(id, dto);
+  update(@Param("id") id: string, @Body() dto: UpdateProductDto, @CurrentUser() user: AuthUser) {
+    return this.svc.update(id, dto, user.id);
   }
 
   @Delete("admin/products/:id")

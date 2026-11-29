@@ -15,10 +15,12 @@ import { Public } from "../../common/decorators/public.decorator";
 import { CurrentUser } from "../../common/decorators/current-user.decorator";
 import { RequirePermissions } from "../../common/decorators/require-permissions.decorator";
 import type { AuthUser } from "../../common/types/auth-user";
-import { OrderStatus } from "@prisma/client";
 import { OrdersService } from "./orders.service";
 import { CreateOrderDto } from "./dto/create-order.dto";
 import { UpdateOrderStatusDto } from "./dto/update-order-status.dto";
+import { CancelOrderDto } from "./dto/cancel-order.dto";
+import { RecordRefundDto } from "./dto/record-refund.dto";
+import { ListOrdersQueryDto } from "./dto/list-orders-query.dto";
 import { ensureGuestToken, readGuestToken } from "../cart/guest-token";
 
 @Controller()
@@ -49,8 +51,13 @@ export class OrdersController {
 
   @Public()
   @Get("store/orders/:reference")
-  byReference(@Param("reference") reference: string) {
-    return this.svc.findByReference(reference);
+  byReference(@Param("reference") reference: string, @Req() req: Request) {
+    const user = (req as any).user as AuthUser | undefined;
+    return this.svc.findByReference(reference, {
+      userId: user?.id,
+      guestToken: readGuestToken(req),
+      sessionExpired: (req as any).authExpired === true,
+    });
   }
 
   @Get("me/orders")
@@ -58,21 +65,52 @@ export class OrdersController {
     return this.svc.listForUser(user.id);
   }
 
+  @Get("me/orders/:id")
+  myOrder(@Param("id") id: string, @CurrentUser() user: AuthUser) {
+    return this.svc.findMineById(id, user.id);
+  }
+
   @Get("admin/orders")
   @RequirePermissions("orders:read")
-  list(@Query("status") status?: OrderStatus) {
-    return this.svc.listAdmin(status);
+  list(@Query() query: ListOrdersQueryDto) {
+    return this.svc.listAdmin(query);
   }
 
   @Get("admin/orders/:id")
   @RequirePermissions("orders:read")
-  get(@Param("id") id: string, @CurrentUser() user: AuthUser) {
-    return this.svc.findById(id, user);
+  get(@Param("id") id: string) {
+    return this.svc.findAdminById(id);
   }
 
   @Patch("admin/orders/:id/status")
   @RequirePermissions("orders:write:status")
   setStatus(@Param("id") id: string, @Body() dto: UpdateOrderStatusDto) {
     return this.svc.updateStatus(id, dto.status);
+  }
+
+  @Post("admin/orders/:id/allocate-inventory")
+  @RequirePermissions("orders:write:status")
+  allocateInventory(@Param("id") id: string, @CurrentUser() user: AuthUser) {
+    return this.svc.allocateInventory(id, user.id);
+  }
+
+  @Post("admin/orders/:id/cancel")
+  @RequirePermissions("orders:write:cancel")
+  cancel(
+    @Param("id") id: string,
+    @Body() dto: CancelOrderDto,
+    @CurrentUser() user: AuthUser,
+  ) {
+    return this.svc.cancelAdmin(id, dto, user.id);
+  }
+
+  @Post("admin/orders/:id/refund")
+  @RequirePermissions("orders:write:refund")
+  recordRefund(
+    @Param("id") id: string,
+    @Body() dto: RecordRefundDto,
+    @CurrentUser() user: AuthUser,
+  ) {
+    return this.svc.recordRefund(id, dto, user.id);
   }
 }

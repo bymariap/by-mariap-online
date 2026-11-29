@@ -36,21 +36,25 @@ model RolePermission {
 }
 
 model User {
-  id            String         @id @default(cuid())
-  email         String         @unique
-  passwordHash  String
-  fullName      String
-  phone         String?
-  roleId        String
-  role          Role           @relation(fields: [roleId], references: [id])
-  specialist    Specialist?
-  refreshTokens RefreshToken[]
-  consents      Consent[]
-  createdAt     DateTime       @default(now())
-  updatedAt     DateTime       @updatedAt
-  cart          Cart?
-  orders        Order[]
-  appointments  Appointment[]  @relation("CustomerAppointments")
+  id                 String              @id @default(cuid())
+  email              String              @unique
+  passwordHash       String
+  fullName           String
+  phone              String?
+  roleId             String
+  role               Role                @relation(fields: [roleId], references: [id])
+  specialist         Specialist?
+  refreshTokens      RefreshToken[]
+  consents           Consent[]
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
+  cart               Cart?
+  orders             Order[]
+  appointments       Appointment[]       @relation("CustomerAppointments")
+  cancelledOrders    Order[]             @relation("OrderCancelledBy")
+  inventoryMovements InventoryMovement[] @relation("InventoryMovementActor")
+  orderEvents        OrderEvent[]        @relation("OrderEventActor")
+  paymentRefunds     PaymentRefund[]     @relation("PaymentRefundRecordedBy")
 }
 
 model Specialist {
@@ -116,19 +120,21 @@ model Category {
 }
 
 model Product {
-  id            String            @id @default(cuid())
-  name          String
-  slug          String            @unique
-  description   String?
-  priceCop      Int // colombian pesos, no decimals
-  stockQuantity Int               @default(0)
-  imageUrls     String[]          @default([])
-  status        ProductStatus     @default(draft)
-  categories    ProductCategory[]
-  createdAt     DateTime          @default(now())
-  updatedAt     DateTime          @updatedAt
-  cartItems     CartItem[]
-  orderItems    OrderItem[]
+  id                 String                     @id @default(cuid())
+  name               String
+  slug               String                     @unique
+  description        String?
+  priceCop           Int // colombian pesos, no decimals
+  stockQuantity      Int                        @default(0)
+  imageUrls          String[]                   @default([])
+  status             ProductStatus              @default(draft)
+  categories         ProductCategory[]
+  createdAt          DateTime                   @default(now())
+  updatedAt          DateTime                   @updatedAt
+  cartItems          CartItem[]
+  orderItems         OrderItem[]
+  reservationItems   InventoryReservationItem[]
+  inventoryMovements InventoryMovement[]
 
   @@index([status])
 }
@@ -187,55 +193,189 @@ enum OrderStatus {
   shipped
   delivered
   cancelled
+  expired
+  payment_review
+}
+
+enum CancellationSource {
+  admin
+  provider
+  system
+}
+
+enum InventoryReservationStatus {
+  active
+  consumed
+  released
+  returned
+}
+
+enum InventoryMovementType {
+  reservation_created
+  reservation_consumed
+  reservation_released
+  reservation_returned
+  manual_adjustment
 }
 
 model Order {
-  id              String      @id @default(cuid())
-  reference       String      @unique
-  customerId      String?
-  customer        User?       @relation(fields: [customerId], references: [id])
-  guestEmail      String?
-  guestPhone      String?
-  items           OrderItem[]
-  subtotal        Int
-  shippingCost    Int
-  total           Int
-  status          OrderStatus @default(pending)
-  shippingAddress Json
-  shippingMethod  String
-  payment         Payment?
-  createdAt       DateTime    @default(now())
-  updatedAt       DateTime    @updatedAt
+  id                   String                 @id @default(cuid())
+  reference            String                 @unique
+  customerId           String?
+  customer             User?                  @relation(fields: [customerId], references: [id])
+  guestEmail           String?
+  guestPhone           String?
+  guestAccessTokenHash String?
+  items                OrderItem[]
+  subtotal             Int
+  shippingCost         Int
+  total                Int
+  status               OrderStatus            @default(pending)
+  shippingAddress      Json
+  shippingMethod       String
+  payment              Payment?
+  reservations         InventoryReservation[]
+  inventoryMovements   InventoryMovement[]
+  events               OrderEvent[]
+  cancellationSource   CancellationSource?
+  cancellationReasonCode String?
+  cancellationNote     String?
+  cancelledAt          DateTime?
+  cancelledByUserId    String?
+  cancelledBy          User?                  @relation("OrderCancelledBy", fields: [cancelledByUserId], references: [id])
+  createdAt            DateTime               @default(now())
+  updatedAt            DateTime               @updatedAt
 
   @@index([customerId])
   @@index([status])
 }
 
 model OrderItem {
-  id                String  @id @default(cuid())
-  orderId           String
-  order             Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
-  productId         String
-  product           Product @relation(fields: [productId], references: [id])
-  nameSnapshot      String
-  quantity          Int
-  unitPriceSnapshot Int
+  id                 String                     @id @default(cuid())
+  orderId            String
+  order              Order                      @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  productId          String
+  product            Product                    @relation(fields: [productId], references: [id])
+  reservationItems   InventoryReservationItem[]
+  inventoryMovements InventoryMovement[]
+  nameSnapshot       String
+  quantity           Int
+  unitPriceSnapshot  Int
+}
+
+// ---------- Inventory ----------
+
+model InventoryReservation {
+  id            String                     @id @default(cuid())
+  orderId       String
+  order         Order                      @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  status        InventoryReservationStatus @default(active)
+  expiresAt     DateTime?
+  consumedAt    DateTime?
+  releasedAt    DateTime?
+  returnedAt    DateTime?
+  releaseReason String?
+  items         InventoryReservationItem[]
+  movements     InventoryMovement[]
+  createdAt     DateTime                   @default(now())
+  updatedAt     DateTime                   @updatedAt
+
+  @@index([status, expiresAt])
+}
+
+model InventoryReservationItem {
+  id            String               @id @default(cuid())
+  reservationId String
+  reservation   InventoryReservation @relation(fields: [reservationId], references: [id], onDelete: Cascade)
+  orderItemId   String
+  orderItem     OrderItem            @relation(fields: [orderItemId], references: [id], onDelete: Cascade)
+  productId     String
+  product       Product              @relation(fields: [productId], references: [id])
+  quantity      Int
+
+  @@index([productId])
+}
+
+model InventoryMovement {
+  id             String                @id @default(cuid())
+  productId      String
+  product        Product               @relation(fields: [productId], references: [id])
+  orderId        String?
+  order          Order?                @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  orderItemId    String?
+  orderItem      OrderItem?            @relation(fields: [orderItemId], references: [id], onDelete: SetNull)
+  reservationId  String?
+  reservation    InventoryReservation? @relation(fields: [reservationId], references: [id], onDelete: SetNull)
+  type           InventoryMovementType
+  quantity       Int
+  delta          Int
+  idempotencyKey String                @unique
+  actorId        String?
+  actor          User?                 @relation("InventoryMovementActor", fields: [actorId], references: [id], onDelete: SetNull)
+  reason         String
+  metadata       Json?
+  createdAt      DateTime              @default(now())
+
+  @@index([productId, createdAt])
+  @@index([orderId, createdAt])
+}
+
+model OrderEvent {
+  id             String       @id @default(cuid())
+  orderId        String
+  order          Order        @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  idempotencyKey String       @unique
+  previousStatus OrderStatus?
+  nextStatus     OrderStatus?
+  type           String
+  actorId        String?
+  actor          User?        @relation("OrderEventActor", fields: [actorId], references: [id], onDelete: SetNull)
+  metadata       Json?
+  createdAt      DateTime     @default(now())
+
+  @@index([orderId, createdAt])
 }
 
 // ---------- Payments ----------
 
+enum PaymentStatus {
+  pending
+  approved
+  declined
+  voided
+  error
+  expired
+  cancelled
+  refund_pending
+  refunded
+}
+
 model Payment {
-  id           String   @id @default(cuid())
-  orderId      String   @unique
-  order        Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  id           String         @id @default(cuid())
+  orderId      String         @unique
+  order        Order          @relation(fields: [orderId], references: [id], onDelete: Cascade)
   provider     String // "wompi"
-  providerTxId String?  @unique
-  status       String // pending | approved | declined | voided | error
+  providerTxId String?        @unique
+  status       PaymentStatus  @default(pending)
   amount       Int
-  currency     String   @default("COP")
+  currency     String         @default("COP")
   rawPayload   Json?
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+  refund       PaymentRefund?
+  createdAt    DateTime       @default(now())
+  updatedAt    DateTime       @updatedAt
+}
+
+model PaymentRefund {
+  id               String   @id @default(cuid())
+  paymentId        String   @unique
+  payment          Payment  @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  reference        String   @unique
+  note             String?
+  recordedByUserId String?
+  recordedBy       User?    @relation("PaymentRefundRecordedBy", fields: [recordedByUserId], references: [id], onDelete: SetNull)
+  recordedAt       DateTime @default(now())
+
+  @@index([recordedByUserId])
 }
 
 model WebhookLog {
@@ -246,6 +386,7 @@ model WebhookLog {
   rawPayload  Json
   receivedAt  DateTime  @default(now())
   processedAt DateTime?
+  rejectionReason String?
 
   @@unique([provider, eventKey])
 }
@@ -309,7 +450,7 @@ model Appointment {
   specialist      Specialist        @relation(fields: [specialistId], references: [id])
   serviceId       String
   service         Service           @relation(fields: [serviceId], references: [id])
-  scheduledAt     DateTime          // UTC instant
+  scheduledAt     DateTime // UTC instant
   durationMinutes Int
   status          AppointmentStatus @default(scheduled)
   notes           String?

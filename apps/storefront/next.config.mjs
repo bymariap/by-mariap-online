@@ -2,6 +2,18 @@
 export default {
   reactStrictMode: true,
   images: { remotePatterns: [{ protocol: "https", hostname: "**" }] },
+  async rewrites() {
+    const apiBase = (
+      process.env.API_INTERNAL_BASE_URL ?? "http://localhost:3001"
+    ).replace(/\/$/, "");
+
+    return [
+      {
+        source: "/api/:path*",
+        destination: `${apiBase}/:path*`,
+      },
+    ];
+  },
   webpack(config) {
     config.module.rules.push({
       test: /\.svg$/i,

@@ -36,7 +36,45 @@ export type OrderStatus =
   | "preparing"
   | "shipped"
   | "delivered"
-  | "cancelled";
+  | "cancelled"
+  | "expired"
+  | "payment_review";
+
+export type InventoryReservationStatus =
+  | "active"
+  | "consumed"
+  | "released"
+  | "returned";
+
+export type CancellationSource = "admin" | "provider" | "system";
+
+export interface InventoryShortageLineDTO {
+  productId: string;
+  productName: string;
+  required: number;
+  available: number;
+  missing: number;
+}
+
+export interface OrderReservationSummaryDTO {
+  status: InventoryReservationStatus;
+  expiresAt: string | null;
+}
+
+export interface OrderCancellationSummaryDTO {
+  source: CancellationSource;
+  reasonCode: string | null;
+  note: string | null;
+  cancelledAt: string;
+  cancelledByUserId: string | null;
+}
+
+export interface PaymentRefundSummaryDTO {
+  reference: string;
+  note: string | null;
+  recordedByUserId: string | null;
+  recordedAt: string;
+}
 
 export interface CartItemDTO {
   id: string;
@@ -84,6 +122,8 @@ export interface OrderDTO {
   shippingAddress: ShippingAddressDTO;
   shippingMethod: string;
   items: OrderItemDTO[];
+  payment: PaymentSummaryDTO | null;
+  reservation: OrderReservationSummaryDTO | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -101,6 +141,59 @@ export interface PaymentIntentDTO {
   currency: "COP";
   publicKey: string;
   integritySignature: string;
+}
+
+export type PaymentStatus =
+  | "pending"
+  | "approved"
+  | "declined"
+  | "voided"
+  | "error"
+  | "expired"
+  | "cancelled"
+  | "refund_pending"
+  | "refunded";
+
+export interface PaymentSummaryDTO {
+  provider: string;
+  status: PaymentStatus;
+  providerTxId: string | null;
+  amount: number;
+  currency: string;
+  updatedAt: string;
+}
+
+export interface OrderCustomerSummaryDTO {
+  id: string | null;
+  fullName: string;
+  email: string | null;
+  phone: string | null;
+  kind: "registered" | "guest";
+}
+
+export interface OrderListItemDTO {
+  id: string;
+  reference: string;
+  status: OrderStatus;
+  customer: OrderCustomerSummaryDTO;
+  payment: PaymentSummaryDTO | null;
+  total: number;
+  createdAt: string;
+}
+
+export interface OrderPageDTO {
+  items: OrderListItemDTO[];
+  total: number;
+  page: number;
+  pageSize: number;
+}
+
+export interface OrderAdminDTO extends OrderDTO {
+  customer: OrderCustomerSummaryDTO;
+  cancellation: OrderCancellationSummaryDTO | null;
+  shortages: InventoryShortageLineDTO[];
+  refund: PaymentRefundSummaryDTO | null;
+  allowedNextStatuses: OrderStatus[];
 }
 
 export type ServiceStatus = 'draft' | 'published' | 'archived';
