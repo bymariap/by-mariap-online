@@ -3,6 +3,7 @@ import {
   BadRequestException,
   ConflictException,
   NotFoundException,
+  UnauthorizedException,
 } from "@nestjs/common";
 import { PrismaService } from "../../prisma/prisma.service";
 import { CartService } from "../cart/cart.service";
@@ -848,8 +849,10 @@ describe("OrdersService.findAdminById", () => {
     (prisma.order as any).findUnique.mockResolvedValueOnce({
       ...adminOrder,
       cancellationSource: "provider",
-      cancellationReason: "Payment was cancelled",
+      cancellationReasonCode: "payment_declined",
+      cancellationNote: null,
       cancelledAt: new Date("2026-09-01T12:01:00.000Z"),
+      cancelledByUserId: null,
       reservations: [
         {
           status: "active",
@@ -862,8 +865,8 @@ describe("OrdersService.findAdminById", () => {
         refund: {
           reference: "refund-1",
           note: "Customer request",
-          actorId: "admin-1",
-          createdAt: new Date("2026-09-01T12:02:00.000Z"),
+          recordedByUserId: "admin-1",
+          recordedAt: new Date("2026-09-01T12:02:00.000Z"),
           rawPayload: { secret: "must-not-leak" },
         },
       },
@@ -877,15 +880,17 @@ describe("OrdersService.findAdminById", () => {
     });
     expect(out.cancellation).toEqual({
       source: "provider",
-      reason: "Payment was cancelled",
+      reasonCode: "payment_declined",
+      note: null,
       cancelledAt: "2026-09-01T12:01:00.000Z",
+      cancelledByUserId: null,
     });
     expect(out.shortages).toEqual([]);
     expect(out.refund).toEqual({
       reference: "refund-1",
       note: "Customer request",
-      actorId: "admin-1",
-      createdAt: "2026-09-01T12:02:00.000Z",
+      recordedByUserId: "admin-1",
+      recordedAt: "2026-09-01T12:02:00.000Z",
     });
     expect(out).not.toHaveProperty("guestAccessTokenHash");
     expect(out.payment).not.toHaveProperty("rawPayload");
@@ -1112,6 +1117,71 @@ describe("OrdersService buyer access", () => {
     });
   });
 
+  it("answers SESSION_EXPIRED when a registered order is read with an expired session", async () => {
+    (prisma.order as any).findUnique.mockResolvedValueOnce({
+      customerId: "u1",
+      guestAccessTokenHash: null,
+    });
+
+    const err = await svc
+      .findByReference("BMR-1", { sessionExpired: true })
+      .catch((e) => e);
+
+    expect(err).toBeInstanceOf(UnauthorizedException);
+    expect(err.getResponse()).toMatchObject({ code: "SESSION_EXPIRED" });
+  });
+
+  it("answers SESSION_EXPIRED for unknown and guest orders too, so existence is not revealed", async () => {
+    (prisma.order as any).findUnique.mockResolvedValueOnce(null);
+    await expect(
+      svc.findByReference("BMR-X", { sessionExpired: true }),
+    ).rejects.toBeInstanceOf(UnauthorizedException);
+
+    (prisma.order as any).findUnique.mockResolvedValueOnce({
+      customerId: null,
+      guestAccessTokenHash: hashGuestAccessToken("guest-token-1"),
+    });
+    await expect(
+      svc.findByReference("BMR-1", { sessionExpired: true }),
+    ).rejects.toBeInstanceOf(UnauthorizedException);
+
+    (prisma.order as any).findUnique.mockResolvedValueOnce(null);
+    await expect(
+      svc.findPayableByReference("BMR-X", { sessionExpired: true }),
+    ).rejects.toBeInstanceOf(UnauthorizedException);
+  });
+
+  it("keeps 404 for unknown orders without an expired session", async () => {
+    (prisma.order as any).findUnique.mockResolvedValueOnce(null);
+    await expect(
+      svc.findByReference("BMR-X", {}),
+    ).rejects.toBeInstanceOf(NotFoundException);
+  });
+
+  it("still lets a matching guest cookie read when the session is expired", async () => {
+    (prisma.order as any).findUnique
+      .mockResolvedValueOnce({
+        customerId: null,
+        guestAccessTokenHash: hashGuestAccessToken("guest-token-1"),
+      })
+      .mockResolvedValueOnce({ ...buyerOrder, customerId: null });
+    const out = await svc.findByReference("BMR-1", {
+      guestToken: "guest-token-1",
+      sessionExpired: true,
+    });
+    expect(out.id).toBe("o1");
+  });
+
+  it("answers SESSION_EXPIRED on the payment intent ownership check", async () => {
+    (prisma.order as any).findUnique.mockResolvedValueOnce({
+      customerId: "u1",
+      guestAccessTokenHash: null,
+    });
+    await expect(
+      svc.findPayableByReference("BMR-1", { sessionExpired: true }),
+    ).rejects.toBeInstanceOf(UnauthorizedException);
+  });
+
   it("returns a guest order only when the cookie token matches", async () => {
     (prisma.order as any).findUnique.mockResolvedValueOnce({
       customerId: null,
@@ -1306,8 +1376,10 @@ describe("OrdersService.cancelAdmin", () => {
       ...adminOrder,
       status: "cancelled",
       cancellationSource: "admin",
-      cancellationReason: "customer_request",
+      cancellationReasonCode: "customer_request",
+      cancellationNote: null,
       cancelledAt: new Date("2026-09-01T12:00:00.000Z"),
+      cancelledByUserId: "admin-1",
     });
     return tx;
   }
@@ -1371,8 +1443,9 @@ describe("OrdersService.cancelAdmin", () => {
         data: {
           status: "cancelled",
           cancellationSource: "admin",
-          cancellationReason: "stock_issue",
-          cancelledById: "admin-1",
+          cancellationReasonCode: "stock_issue",
+          cancellationNote: "Damaged lot",
+          cancelledByUserId: "admin-1",
           cancelledAt: expect.any(Date),
         },
       });
@@ -1482,8 +1555,8 @@ describe("OrdersService.recordRefund", () => {
         paymentId: "pay-1",
         reference: "BANK-42",
         note: "Refund completed",
-        actorId: "admin-1",
-        createdAt: new Date("2026-09-03T12:00:00.000Z"),
+        recordedByUserId: "admin-1",
+        recordedAt: new Date("2026-09-03T12:00:00.000Z"),
       },
     });
     expect(tx.payment.update).toHaveBeenCalledWith({

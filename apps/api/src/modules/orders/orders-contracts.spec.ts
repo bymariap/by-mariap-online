@@ -81,8 +81,10 @@ describe("shared order contracts", () => {
     };
     const cancellation: OrderCancellationSummaryDTO = {
       source: "provider",
-      reason: "Payment was cancelled",
+      reasonCode: "payment_declined",
+      note: null,
       cancelledAt: "2026-09-01T12:01:00.000Z",
+      cancelledByUserId: null,
     };
     const shortages: InventoryShortageLineDTO[] = [
       {
@@ -96,8 +98,8 @@ describe("shared order contracts", () => {
     const refund: PaymentRefundSummaryDTO = {
       reference: "refund-1",
       note: "Customer request",
-      actorId: "admin-1",
-      createdAt: "2026-09-01T12:02:00.000Z",
+      recordedByUserId: "admin-1",
+      recordedAt: "2026-09-01T12:02:00.000Z",
     };
     const detail: Pick<
       OrderAdminDTO,

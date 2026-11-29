@@ -11,7 +11,6 @@ import {
 } from "@nestjs/common";
 import { Request, Response } from "express";
 import { Public } from "../../common/decorators/public.decorator";
-import { CurrentUser } from "../../common/decorators/current-user.decorator";
 import type { AuthUser } from "../../common/types/auth-user";
 import { CartService, CartOwner } from "./cart.service";
 import { ensureGuestToken } from "./guest-token";

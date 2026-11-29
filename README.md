@@ -89,3 +89,8 @@ Run E2E (requires Docker):
 ```bash
 pnpm --filter @bymariap/api test:e2e -- --testPathPattern=availability-slots
 ```
+
+## Payments and inventory MVP
+
+- [Production cutover runbook](docs/runbooks/payments-inventory-cutover.md)
+- [Closure and verification evidence](docs/runbooks/payments-inventory-mvp-closure-evidence.md)

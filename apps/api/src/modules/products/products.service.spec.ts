@@ -1,5 +1,8 @@
 import { mockDeep, mockReset } from "jest-mock-extended";
-import { ConflictException, NotFoundException } from "@nestjs/common";
+import { BadRequestException, ConflictException, NotFoundException } from "@nestjs/common";
+import { plainToInstance } from "class-transformer";
+import { validate } from "class-validator";
+import { UpdateProductDto } from "./dto/update-product.dto";
 import { PrismaService } from "../../prisma/prisma.service";
 import { ProductsService } from "./products.service";
 
@@ -80,7 +83,7 @@ describe("ProductsService", () => {
       inventoryMovement: { create: jest.fn() },
     };
     (prisma.$transaction as any).mockImplementationOnce((fn: any) => fn(tx));
-    const result = await (svc.update as any)("p1", { stockQuantity: next, name: "Renamed", categoryIds: ["c2"] }, "server-user");
+    const result = await (svc.update as any)("p1", { stockQuantity: next, expectedStockQuantity: 10, name: "Renamed", categoryIds: ["c2"] }, "server-user");
     expect(order).toEqual(["lock", "read", "update"]);
     expect(result).toMatchObject({ stockQuantity: next, name: "Renamed", priceCop: 50000 });
     expect(tx.product.update).toHaveBeenCalledWith(expect.objectContaining({ data: {
@@ -99,8 +102,54 @@ describe("ProductsService", () => {
       inventoryMovement: { create: jest.fn() },
     };
     (prisma.$transaction as any).mockImplementationOnce((fn: any) => fn(tx));
-    await (svc.update as any)("p1", { stockQuantity: 10 }, "server-user");
+    await (svc.update as any)("p1", { stockQuantity: 10, expectedStockQuantity: 10 }, "server-user");
     expect(tx.inventoryMovement.create).not.toHaveBeenCalled();
+  });
+
+  describe("optimistic stock concurrency", () => {
+    const makeTx = () => ({
+      $queryRaw: jest.fn().mockResolvedValue([{ id: "p1" }]),
+      product: {
+        findUnique: jest.fn().mockResolvedValue(productRow),
+        update: jest.fn().mockImplementation(async ({ data }) => ({ ...productRow, ...data, categories: [] })),
+      },
+      productCategory: { deleteMany: jest.fn() },
+      inventoryMovement: { create: jest.fn() },
+    });
+
+    it("throws 409 STOCK_CHANGED and writes nothing when the expected stock is stale", async () => {
+      const tx = makeTx();
+      (prisma.$transaction as any).mockImplementationOnce((fn: any) => fn(tx));
+      const err: any = await svc.update("p1", { stockQuantity: 12, expectedStockQuantity: 8 }, "server-user").catch((e) => e);
+      expect(err).toBeInstanceOf(ConflictException);
+      expect(err.getStatus()).toBe(409);
+      expect(err.getResponse()).toEqual({ code: "STOCK_CHANGED", currentStockQuantity: 10 });
+      expect(tx.product.update).not.toHaveBeenCalled();
+      expect(tx.productCategory.deleteMany).not.toHaveBeenCalled();
+      expect(tx.inventoryMovement.create).not.toHaveBeenCalled();
+    });
+
+    it("applies the change and audits the movement when the expected stock matches", async () => {
+      const tx = makeTx();
+      (prisma.$transaction as any).mockImplementationOnce((fn: any) => fn(tx));
+      const out = await svc.update("p1", { stockQuantity: 12, expectedStockQuantity: 10 }, "server-user");
+      expect(out.stockQuantity).toBe(12);
+      expect(tx.product.update).toHaveBeenCalledWith(expect.objectContaining({ data: { stockQuantity: 12 } }));
+      expect(tx.inventoryMovement.create).toHaveBeenCalledWith({ data: expect.objectContaining({ delta: 2, quantity: 2 }) });
+    });
+
+    it("rejects stockQuantity without expectedStockQuantity", async () => {
+      await expect(svc.update("p1", { stockQuantity: 12 }, "server-user")).rejects.toBeInstanceOf(BadRequestException);
+    });
+
+    it("DTO validation requires expectedStockQuantity when stockQuantity is present", async () => {
+      const errors = await validate(plainToInstance(UpdateProductDto, { stockQuantity: 5 }));
+      expect(errors.map((e) => e.property)).toEqual(["expectedStockQuantity"]);
+      expect(await validate(plainToInstance(UpdateProductDto, { stockQuantity: 5, expectedStockQuantity: -1 }))).toHaveLength(1);
+      expect(await validate(plainToInstance(UpdateProductDto, { stockQuantity: 5, expectedStockQuantity: 1.5 }))).toHaveLength(1);
+      expect(await validate(plainToInstance(UpdateProductDto, { stockQuantity: 5, expectedStockQuantity: 5 }))).toHaveLength(0);
+      expect(await validate(plainToInstance(UpdateProductDto, { name: "Only name" }))).toHaveLength(0);
+    });
   });
 
   it("rejects a stock change without an authenticated actor", async () => {
