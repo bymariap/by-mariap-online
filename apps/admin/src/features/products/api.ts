@@ -7,6 +7,8 @@ export interface ProductInput {
   description?: string;
   priceCop: number;
   stockQuantity: number;
+  /** Stock loaded in the form; required by the API when stockQuantity is sent on update. */
+  expectedStockQuantity?: number;
   imageUrls: string[];
   categoryIds: string[];
   status: ProductStatus;

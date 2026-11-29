@@ -5,6 +5,16 @@ import type {
 } from "@bymariap/types";
 import { api } from "@/lib/api";
 
+export interface CancelOrderInput {
+  reasonCode: string;
+  note?: string;
+}
+
+export interface RecordRefundInput {
+  refundReference: string;
+  note?: string;
+}
+
 export interface OrderListFilters {
   search?: string;
   status?: OrderStatus;
@@ -36,4 +46,10 @@ export const ordersApi = {
     api.get<OrderAdminDTO>(`/admin/orders/${encodeURIComponent(id)}`),
   setStatus: (id: string, status: OrderStatus) =>
     api.patch<OrderAdminDTO>(`/admin/orders/${encodeURIComponent(id)}/status`, { status }),
+  allocateInventory: (id: string) =>
+    api.post<OrderAdminDTO>(`/admin/orders/${encodeURIComponent(id)}/allocate-inventory`),
+  cancel: (id: string, input: CancelOrderInput) =>
+    api.post<OrderAdminDTO>(`/admin/orders/${encodeURIComponent(id)}/cancel`, input),
+  recordRefund: (id: string, input: RecordRefundInput) =>
+    api.post<OrderAdminDTO>(`/admin/orders/${encodeURIComponent(id)}/refund`, input),
 };

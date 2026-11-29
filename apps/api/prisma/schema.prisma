@@ -54,7 +54,7 @@ model User {
   cancelledOrders    Order[]             @relation("OrderCancelledBy")
   inventoryMovements InventoryMovement[] @relation("InventoryMovementActor")
   orderEvents        OrderEvent[]        @relation("OrderEventActor")
-  paymentRefunds     PaymentRefund[]     @relation("PaymentRefundActor")
+  paymentRefunds     PaymentRefund[]     @relation("PaymentRefundRecordedBy")
 }
 
 model Specialist {
@@ -211,10 +211,11 @@ enum InventoryReservationStatus {
 }
 
 enum InventoryMovementType {
-  reserve
-  consume
-  release
-  return
+  reservation_created
+  reservation_consumed
+  reservation_released
+  reservation_returned
+  manual_adjustment
 }
 
 model Order {
@@ -237,10 +238,11 @@ model Order {
   inventoryMovements   InventoryMovement[]
   events               OrderEvent[]
   cancellationSource   CancellationSource?
-  cancellationReason   String?
+  cancellationReasonCode String?
+  cancellationNote     String?
   cancelledAt          DateTime?
-  cancelledById        String?
-  cancelledBy          User?                  @relation("OrderCancelledBy", fields: [cancelledById], references: [id])
+  cancelledByUserId    String?
+  cancelledBy          User?                  @relation("OrderCancelledBy", fields: [cancelledByUserId], references: [id])
   createdAt            DateTime               @default(now())
   updatedAt            DateTime               @updatedAt
 
@@ -264,15 +266,19 @@ model OrderItem {
 // ---------- Inventory ----------
 
 model InventoryReservation {
-  id        String                     @id @default(cuid())
-  orderId   String
-  order     Order                      @relation(fields: [orderId], references: [id], onDelete: Cascade)
-  status    InventoryReservationStatus @default(active)
-  expiresAt DateTime?
-  items     InventoryReservationItem[]
-  movements InventoryMovement[]
-  createdAt DateTime                   @default(now())
-  updatedAt DateTime                   @updatedAt
+  id            String                     @id @default(cuid())
+  orderId       String
+  order         Order                      @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  status        InventoryReservationStatus @default(active)
+  expiresAt     DateTime?
+  consumedAt    DateTime?
+  releasedAt    DateTime?
+  returnedAt    DateTime?
+  releaseReason String?
+  items         InventoryReservationItem[]
+  movements     InventoryMovement[]
+  createdAt     DateTime                   @default(now())
+  updatedAt     DateTime                   @updatedAt
 
   @@index([status, expiresAt])
 }
@@ -294,8 +300,8 @@ model InventoryMovement {
   id             String                @id @default(cuid())
   productId      String
   product        Product               @relation(fields: [productId], references: [id])
-  orderId        String
-  order          Order                 @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  orderId        String?
+  order          Order?                @relation(fields: [orderId], references: [id], onDelete: Cascade)
   orderItemId    String?
   orderItem      OrderItem?            @relation(fields: [orderItemId], references: [id], onDelete: SetNull)
   reservationId  String?
@@ -360,16 +366,16 @@ model Payment {
 }
 
 model PaymentRefund {
-  id        String   @id @default(cuid())
-  paymentId String   @unique
-  payment   Payment  @relation(fields: [paymentId], references: [id], onDelete: Cascade)
-  reference String   @unique
-  note      String?
-  actorId   String?
-  actor     User?    @relation("PaymentRefundActor", fields: [actorId], references: [id], onDelete: SetNull)
-  createdAt DateTime @default(now())
+  id               String   @id @default(cuid())
+  paymentId        String   @unique
+  payment          Payment  @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  reference        String   @unique
+  note             String?
+  recordedByUserId String?
+  recordedBy       User?    @relation("PaymentRefundRecordedBy", fields: [recordedByUserId], references: [id], onDelete: SetNull)
+  recordedAt       DateTime @default(now())
 
-  @@index([actorId])
+  @@index([recordedByUserId])
 }
 
 model WebhookLog {
@@ -380,6 +386,7 @@ model WebhookLog {
   rawPayload  Json
   receivedAt  DateTime  @default(now())
   processedAt DateTime?
+  rejectionReason String?
 
   @@unique([provider, eventKey])
 }
