@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useMemo, useState } from "react";
+import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useLocation, useSearchParams } from "react-router-dom";
 import type { OrderListItemDTO, OrderStatus, PaymentStatus } from "@bymariap/types";
@@ -219,14 +219,27 @@ export function OrdersPage() {
   const [draft, setDraft] = useState<FilterDraft>(() => draftFromSearchParams(searchParams));
   const [formError, setFormError] = useState<string | null>(null);
 
-  function updateUrl(nextFilters: FilterDraft, nextPage: number) {
-    setSearchParams(searchParamsFromFilters(nextFilters, nextPage));
+  // URL is the source of truth: remember the last query string this page wrote
+  // so only external changes (back, nav link) resync the draft.
+  const lastWrittenRef = useRef(searchParams.toString());
+
+  function updateUrl(nextFilters: FilterDraft, nextPage: number, options?: { replace?: boolean }) {
+    const next = searchParamsFromFilters(nextFilters, nextPage);
+    lastWrittenRef.current = next.toString();
+    setSearchParams(next, options);
   }
+
+  useEffect(() => {
+    if (searchParams.toString() === lastWrittenRef.current) return;
+    lastWrittenRef.current = searchParams.toString();
+    setDraft(committed);
+    setFormError(null);
+  }, [searchParams, committed]);
 
   useEffect(() => {
     if (draft.search.trim() === committed.search) return;
     const timeout = window.setTimeout(() => {
-      updateUrl({ ...committed, search: draft.search.trim() }, 1);
+      updateUrl({ ...committed, search: draft.search.trim() }, 1, { replace: true });
     }, 350);
     return () => window.clearTimeout(timeout);
   }, [committed, draft.search]);

@@ -213,11 +213,11 @@ describe("Order admin authorization and state ownership E2E", () => {
 
     // The normal product editor API, including products:write and audit actor,
     // must integrate with review allocation; a direct Prisma restock misses it.
-    await writer.patch(`/admin/products/${products[0].id}`).send({ stockQuantity: 3 }).expect(403);
+    await writer.patch(`/admin/products/${products[0].id}`).send({ stockQuantity: 3, expectedStockQuantity: 1 }).expect(403);
     const editor = request.agent(app.getHttpServer());
     await login(editor, wildcardEmail);
-    await editor.patch(`/admin/products/${products[0].id}`).send({ stockQuantity: 3 }).expect(200);
-    await editor.patch(`/admin/products/${products[1].id}`).send({ stockQuantity: 4 }).expect(200);
+    await editor.patch(`/admin/products/${products[0].id}`).send({ stockQuantity: 3, expectedStockQuantity: 1 }).expect(200);
+    await editor.patch(`/admin/products/${products[1].id}`).send({ stockQuantity: 4, expectedStockQuantity: 0 }).expect(200);
     const actor = await prisma.user.findUniqueOrThrow({ where: { email: wildcardEmail } });
     expect(await prisma.inventoryMovement.findMany({ where: { productId: { in: products.map(p => p.id) }, type: "manual_adjustment" }, orderBy: { delta: "asc" } }))
       .toEqual([

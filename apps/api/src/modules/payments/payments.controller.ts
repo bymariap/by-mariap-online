@@ -19,6 +19,7 @@ export class PaymentsController {
     return this.svc.createIntent(orderReference, {
       userId: user?.id,
       guestToken: readGuestToken(req),
+      sessionExpired: (req as any).authExpired === true,
     });
   }
 

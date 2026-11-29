@@ -2,6 +2,7 @@ import { INestApplication, ValidationPipe } from "@nestjs/common";
 import { Test } from "@nestjs/testing";
 import { PrismaClient } from "@prisma/client";
 import bcrypt from "bcrypt";
+import { JwtService } from "@nestjs/jwt";
 import cookieParser from "cookie-parser";
 import request from "supertest";
 import { AppModule } from "../src/app.module";
@@ -124,6 +125,53 @@ describe("Order buyer access E2E", () => {
     await login(other, otherEmail);
     await other.get(`/store/orders/${reference}`).expect(404);
     await other.get(`/me/orders/${id}`).expect(404);
+  });
+
+  it("reports SESSION_EXPIRED to the owner whose access cookie is expired or invalid", async () => {
+    const owner = request.agent(app.getHttpServer());
+    await login(owner, ownerEmail);
+    await owner.post("/store/cart/items").send({ productId, quantity: 1 }).expect(201);
+    const { reference } = (await owner.post("/store/orders").send(orderPayload()).expect(201)).body;
+
+    const expired = new JwtService().sign(
+      { sub: "x", email: ownerEmail, role: "customer", exp: Math.floor(Date.now() / 1000) - 60 },
+      { secret: process.env.JWT_ACCESS_SECRET! },
+    );
+    for (const token of [expired, "garbage"]) {
+      const read = await request(app.getHttpServer())
+        .get(`/store/orders/${reference}`)
+        .set("Cookie", `access_token=${token}`)
+        .expect(401);
+      expect(read.body).toMatchObject({ code: "SESSION_EXPIRED" });
+      const intent = await request(app.getHttpServer())
+        .post(`/store/payments/intent/${reference}`)
+        .set("Cookie", `access_token=${token}`)
+        .expect(401);
+      expect(intent.body).toMatchObject({ code: "SESSION_EXPIRED" });
+    }
+
+    await request(app.getHttpServer()).get(`/store/orders/${reference}`).expect(404);
+    const unknown = await request(app.getHttpServer())
+      .get("/store/orders/BMR-DOES-NOT-EXIST")
+      .set("Cookie", "access_token=garbage")
+      .expect(401);
+    expect(unknown.body).toMatchObject({ code: "SESSION_EXPIRED" });
+    await request(app.getHttpServer())
+      .get("/store/orders/BMR-DOES-NOT-EXIST")
+      .expect(404);
+  });
+
+  it("still serves a guest order with the guest cookie when the access cookie is expired", async () => {
+    const { reference, guestToken } = await createGuestOrder();
+    await request(app.getHttpServer())
+      .get(`/store/orders/${reference}`)
+      .set("Cookie", `access_token=garbage; guest_token=${guestToken}`)
+      .expect(200);
+    await request(app.getHttpServer())
+      .get(`/store/orders/${reference}`)
+      .set("Cookie", "access_token=garbage")
+      .expect(401);
+    await request(app.getHttpServer()).get(`/store/orders/${reference}`).expect(404);
   });
 
   it("keeps catalog, cart, shipping, and guest checkout routes public", async () => {

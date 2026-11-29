@@ -475,6 +475,63 @@ describe("Wompi webhook E2E", () => {
     expect(await prisma.inventoryMovement.count({ where: { orderId: order.id, type: "reservation_consumed" } })).toBe(1);
   });
 
+  it("records and acknowledges webhooks for an unknown reference or a mismatched amount/currency", async () => {
+    const { order } = await checkoutFixture();
+    const unknown = wompiEvent("BMR-DOES-NOT-EXIST", "APPROVED", `${order.id}-unknown`, 1000);
+    await postWompiEvent(unknown).expect(201);
+    const amount = wompiEvent(order.reference, "APPROVED", `${order.id}-amount`, order.total * 100 + 1);
+    await postWompiEvent(amount).expect(201);
+    const currency = wompiEvent(order.reference, "APPROVED", `${order.id}-currency`, order.total * 100);
+    providerTransactions.set(`${order.id}-currency`, { ...providerTransactions.get(`${order.id}-currency`)!, currency: "USD" });
+    await postWompiEvent(currency).expect(201);
+    for (const [event, reason] of [[unknown, "UNKNOWN_REFERENCE"], [amount, "AMOUNT_MISMATCH"], [currency, "CURRENCY_MISMATCH"]] as const) {
+      expect(await prisma.webhookLog.findUniqueOrThrow({ where: { provider_eventKey: { provider: "wompi", eventKey: event.checksum } } })).toMatchObject({ processedAt: expect.any(Date), rejectionReason: reason });
+    }
+    // A redelivery of an already rejected event is idempotent.
+    await postWompiEvent(amount).expect(201);
+    expect(await prisma.webhookLog.count({ where: { eventKey: amount.checksum } })).toBe(1);
+    expect(await prisma.order.findUniqueOrThrow({ where: { id: order.id } })).toMatchObject({ status: "pending" });
+    expect(await prisma.payment.findUniqueOrThrow({ where: { orderId: order.id } })).toMatchObject({ status: "pending" });
+  });
+
+  it("keeps a failing provider lookup retryable without persisting the event", async () => {
+    const { order } = await checkoutFixture();
+    const event = wompiEvent(order.reference, "APPROVED", `${order.id}-lookup`, order.total * 100);
+    providerTransactions.delete(`${order.id}-lookup`);
+    await postWompiEvent(event).expect(500);
+    expect(await prisma.webhookLog.findUnique({ where: { provider_eventKey: { provider: "wompi", eventKey: event.checksum } } })).toBeNull();
+  });
+
+  it("records OrderEvents for a late approval after admin cancellation and for approved transitions, once per event", async () => {
+    const { order: cancelled } = await checkoutFixture();
+    await endReservation(cancelled.id, "admin");
+    await prisma.payment.update({ where: { orderId: cancelled.id }, data: { providerTxId: "tx_previous" } });
+    const late = wompiEvent(cancelled.reference, "APPROVED", `${cancelled.id}-late`, cancelled.total * 100);
+    await postWompiEvent(late).expect(201);
+    await postWompiEvent(late).expect(201);
+    expect(await prisma.payment.findUniqueOrThrow({ where: { orderId: cancelled.id } })).toMatchObject({ status: "refund_pending", providerTxId: `${cancelled.id}-late` });
+    const lateEvents = await prisma.orderEvent.findMany({ where: { orderId: cancelled.id, type: "payment.late_approval" } });
+    expect(lateEvents).toHaveLength(1);
+    expect(lateEvents[0]).toMatchObject({
+      idempotencyKey: `webhook:wompi:${late.checksum}:event:payment.late_approval`,
+      previousStatus: "cancelled",
+      nextStatus: "cancelled",
+      metadata: { providerTxId: `${cancelled.id}-late`, previousProviderTxId: "tx_previous", previousPaymentStatus: "cancelled", paymentStatus: "refund_pending" },
+    });
+
+    const { order: pending } = await checkoutFixture();
+    const approved = wompiEvent(pending.reference, "APPROVED", `${pending.id}-approved`, pending.total * 100);
+    await postWompiEvent(approved).expect(201);
+    const events = await prisma.orderEvent.findMany({ where: { orderId: pending.id, type: "payment.approved" } });
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      idempotencyKey: `webhook:wompi:${approved.checksum}:event:payment.approved`,
+      previousStatus: "pending",
+      nextStatus: "paid",
+      metadata: { providerTxId: `${pending.id}-approved`, previousPaymentStatus: "pending" },
+    });
+  });
+
   it("webhook with invalid checksum returns 401", async () => {
     await request(app.getHttpServer())
       .post("/webhooks/wompi")

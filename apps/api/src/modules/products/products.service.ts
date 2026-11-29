@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   ConflictException,
   Injectable,
   NotFoundException,
@@ -91,6 +92,9 @@ export class ProductsService {
     if (dto.stockQuantity !== undefined && !actorId) {
       throw new UnauthorizedException("Stock adjustments require an authenticated actor");
     }
+    if (dto.stockQuantity !== undefined && dto.expectedStockQuantity === undefined) {
+      throw new BadRequestException("expectedStockQuantity is required when stockQuantity is sent");
+    }
     try {
       return await this.prisma.$transaction(async (tx) => {
         let delta = 0;
@@ -98,12 +102,19 @@ export class ProductsService {
           await tx.$queryRaw`SELECT id FROM "Product" WHERE id = ${id} FOR UPDATE`;
           const current = await tx.product.findUnique({ where: { id } });
           if (!current) throw new NotFoundException();
+          if (current.stockQuantity !== dto.expectedStockQuantity) {
+            throw new ConflictException({
+              code: "STOCK_CHANGED",
+              currentStockQuantity: current.stockQuantity,
+            });
+          }
           delta = dto.stockQuantity - current.stockQuantity;
         }
         if (dto.categoryIds) {
           await tx.productCategory.deleteMany({ where: { productId: id } });
         }
         const { categoryIds, ...rest } = dto;
+        delete rest.expectedStockQuantity; // concurrency token, not a column
         const row = await tx.product.update({
           where: { id },
           data: {

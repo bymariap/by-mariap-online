@@ -186,6 +186,63 @@ describe("OrderDetailPage", () => {
     expect(screen.queryByText(/\d{1,2} de agosto.*cancelado/i)).not.toBeInTheDocument();
   });
 
+  it("muestra los registros de cancelación y reembolso del pedido", async () => {
+    getOrder.mockResolvedValueOnce({
+      ...order,
+      status: "cancelled",
+      allowedNextStatuses: [],
+      payment: { ...order.payment!, status: "refunded" },
+      cancellation: { source: "admin", reasonCode: "stock_issue", note: "Lote dañado", cancelledAt: "2026-08-24T15:00:00.000Z", cancelledByUserId: "user-77" },
+      refund: { reference: "REF-9001", note: "Transferencia manual", recordedByUserId: "user-88", recordedAt: "2026-08-25T15:00:00.000Z" },
+    });
+    renderPage();
+    const cancellation = await screen.findByRole("region", { name: "Cancelación" });
+    expect(within(cancellation).getByText("Administración")).toBeInTheDocument();
+    expect(within(cancellation).getByText("Problema de inventario")).toBeInTheDocument();
+    expect(within(cancellation).getByText("Lote dañado")).toBeInTheDocument();
+    expect(within(cancellation).getByText("user-77")).toBeInTheDocument();
+    expect(within(cancellation).getByText(/^24\/08\/2026/)).toBeInTheDocument();
+    const refund = screen.getByRole("region", { name: "Reembolso" });
+    expect(within(refund).getByText("REF-9001")).toBeInTheDocument();
+    expect(within(refund).getByText("Transferencia manual")).toBeInTheDocument();
+    expect(within(refund).getByText("user-88")).toBeInTheDocument();
+    expect(within(refund).getByText(/^25\/08\/2026/)).toBeInTheDocument();
+  });
+
+  it("muestra cancelación por vencimiento sin actor ni reembolso", async () => {
+    getOrder.mockResolvedValueOnce({
+      ...order,
+      status: "cancelled",
+      allowedNextStatuses: [],
+      cancellation: { source: "system", reasonCode: "reservation_timeout", note: null, cancelledAt: "2026-08-24T15:00:00.000Z", cancelledByUserId: null },
+    });
+    renderPage();
+    const cancellation = await screen.findByRole("region", { name: "Cancelación" });
+    expect(within(cancellation).getByText("Vencimiento de la reserva")).toBeInTheDocument();
+    expect(within(cancellation).queryByText("Cancelado por")).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Reembolso" })).not.toBeInTheDocument();
+  });
+
+  it.each([["payment_voided", "Pago anulado"], ["payment_error", "Error en el pago"]])("traduce el motivo %s", async (reasonCode, label) => {
+    getOrder.mockResolvedValueOnce({
+      ...order,
+      status: "cancelled",
+      allowedNextStatuses: [],
+      cancellation: { source: "provider", reasonCode, note: null, cancelledAt: "2026-08-24T15:00:00.000Z", cancelledByUserId: null },
+    });
+    renderPage();
+    const cancellation = await screen.findByRole("region", { name: "Cancelación" });
+    expect(within(cancellation).getByText("Proveedor de pago")).toBeInTheDocument();
+    expect(within(cancellation).getByText(label)).toBeInTheDocument();
+  });
+
+  it("no muestra bloques de cancelación ni reembolso si no hay datos", async () => {
+    renderPage();
+    await screen.findByText("Pedido BMP-20260823-001");
+    expect(screen.queryByRole("region", { name: "Cancelación" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Reembolso" })).not.toBeInTheDocument();
+  });
+
   it("ofrece únicamente la acción de entrega autorizada", async () => {
     getOrder.mockResolvedValueOnce({ ...order, status: "shipped", allowedNextStatuses: ["delivered"] });
     renderPage();

@@ -5,7 +5,7 @@ import { Select } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import type { CancelOrderInput } from "./api";
 
-const reasons = [
+export const cancellationReasons = [
   { value: "customer_request", label: "Solicitud del cliente" },
   { value: "stock_issue", label: "Problema de inventario" },
   { value: "payment_issue", label: "Problema de pago" },
@@ -13,6 +13,15 @@ const reasons = [
   { value: "fraud_risk", label: "Riesgo de fraude" },
   { value: "other", label: "Otro motivo" },
 ] as const;
+
+// Includes codes written by the system/provider, which admins cannot select.
+export const cancellationReasonLabels: Record<string, string> = {
+  ...Object.fromEntries(cancellationReasons.map((reason) => [reason.value, reason.label])),
+  reservation_timeout: "Vencimiento de la reserva",
+  payment_declined: "Pago rechazado",
+  payment_voided: "Pago anulado",
+  payment_error: "Error en el pago",
+};
 
 export function CancelOrderDialog({ open, onOpenChange, onSubmit, isSubmitting, message }: {
   open: boolean;
@@ -22,7 +31,7 @@ export function CancelOrderDialog({ open, onOpenChange, onSubmit, isSubmitting, 
   message?: string | null;
 }) {
   const initialFocusRef = useRef<HTMLSelectElement>(null);
-  const [reasonCode, setReasonCode] = useState<(typeof reasons)[number]["value"]>("customer_request");
+  const [reasonCode, setReasonCode] = useState<(typeof cancellationReasons)[number]["value"]>("customer_request");
   const [note, setNote] = useState("");
   const [validationError, setValidationError] = useState<string | null>(null);
 
@@ -44,7 +53,7 @@ export function CancelOrderDialog({ open, onOpenChange, onSubmit, isSubmitting, 
       <div>
         <label className="mb-1 block text-sm font-medium" htmlFor="cancellation-reason">Motivo de cancelación</label>
         <Select className="min-h-11" ref={initialFocusRef} id="cancellation-reason" value={reasonCode} disabled={isSubmitting} onChange={(event) => { setReasonCode(event.target.value as typeof reasonCode); setValidationError(null); }}>
-          {reasons.map((reason) => <option key={reason.value} value={reason.value}>{reason.label}</option>)}
+          {cancellationReasons.map((reason) => <option key={reason.value} value={reason.value}>{reason.label}</option>)}
         </Select>
       </div>
       <div>
