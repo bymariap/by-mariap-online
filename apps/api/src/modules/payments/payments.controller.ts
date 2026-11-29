@@ -1,4 +1,4 @@
-import { Body, Controller, Headers, Param, Post, Req } from "@nestjs/common";
+import { Body, Controller, Param, Post, Req } from "@nestjs/common";
 import { Request } from "express";
 import { Public } from "../../common/decorators/public.decorator";
 import { PaymentsService } from "./payments.service";
@@ -19,16 +19,14 @@ export class PaymentsController {
     return this.svc.createIntent(orderReference, {
       userId: user?.id,
       guestToken: readGuestToken(req),
+      sessionExpired: (req as any).authExpired === true,
     });
   }
 
   @Public()
   @Post("webhooks/wompi")
-  async webhook(
-    @Body() body: any,
-    @Headers("x-event-checksum") headerChecksum: string,
-  ) {
-    await this.svc.processWebhook(body, headerChecksum ?? "");
+  async webhook(@Body() body: any) {
+    await this.svc.processWebhook(body);
     return { ok: true };
   }
 }

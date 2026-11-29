@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
@@ -11,12 +11,13 @@ import { api, ApiError } from "@/lib/api/client";
 import { endpoints } from "@/lib/api/endpoints";
 import { useCart } from "@/lib/cart/hooks";
 import { useMe } from "@/lib/auth/hooks";
-import { buildWompiRedirectUrl } from "@/lib/wompi";
+import { redirectToWompi } from "@/lib/payments";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Separator } from "@/components/ui/separator";
 import { formatCop } from "@/lib/format";
 import Image from "next/image";
+import Link from "next/link";
 import type {
   OrderDTO,
   PaymentIntentDTO,
@@ -39,6 +40,9 @@ export default function CheckoutPage() {
   const router = useRouter();
   const cart = useCart();
   const me = useMe();
+  const [pendingOrderReference, setPendingOrderReference] = useState<string | null>(null);
+  const [isRetryingPayment, setIsRetryingPayment] = useState(false);
+  const [paymentRecovery, setPaymentRecovery] = useState<"unknown" | "pending" | "expired" | "unavailable" | "updated">("unknown");
   const form = useForm<FormValues>({
     resolver: zodResolver(schema),
     defaultValues: {
@@ -79,7 +83,76 @@ export default function CheckoutPage() {
   const shippingCost = selectedZone?.priceCop ?? 0;
   const total = (cart.data?.subtotal ?? 0) + shippingCost;
 
+  function handleOrderStatus(order: OrderDTO, reference: string) {
+    if (order.status === "expired") {
+      setPaymentRecovery("expired");
+      return false;
+    }
+    if (order.status !== "pending") {
+      setPaymentRecovery("updated");
+      router.push(`/checkout/confirmacion?orderRef=${encodeURIComponent(reference)}`);
+      return false;
+    }
+    setPaymentRecovery("pending");
+    return true;
+  }
+
+  async function recoverPayment(reference: string): Promise<boolean> {
+    setPendingOrderReference(reference);
+    try {
+      const currentOrder = await api.get<OrderDTO>(endpoints.storeOrder(reference));
+      return handleOrderStatus(currentOrder, reference);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) {
+        setPaymentRecovery("unavailable");
+        return false;
+      }
+      setPaymentRecovery("unknown");
+      toast.error(
+        "No pudimos consultar el estado actual del pago. Vuelve a consultar esta misma orden.",
+      );
+      return false;
+    }
+  }
+
+  async function handlePaymentError(error: unknown, reference: string) {
+    // Expiration is authoritative even if a subsequent lookup is unavailable.
+    if (error instanceof ApiError && (error.body as { code?: string } | null)?.code === "ORDER_EXPIRED") {
+      setPaymentRecovery("expired");
+      return;
+    }
+    await recoverPayment(reference);
+  }
+
+  async function retryPayment() {
+    if (!pendingOrderReference || paymentRecovery !== "pending" || isRetryingPayment) return;
+
+    setIsRetryingPayment(true);
+    try {
+      if (!(await recoverPayment(pendingOrderReference))) return;
+      const intent = await api.post<PaymentIntentDTO>(
+        endpoints.storePayIntent(pendingOrderReference),
+      );
+      redirectToWompi(intent, pendingOrderReference);
+    } catch (error) {
+      await handlePaymentError(error, pendingOrderReference);
+    } finally {
+      setIsRetryingPayment(false);
+    }
+  }
+
+  async function consultPayment() {
+    if (!pendingOrderReference || isRetryingPayment) return;
+    setIsRetryingPayment(true);
+    try {
+      await recoverPayment(pendingOrderReference);
+    } finally {
+      setIsRetryingPayment(false);
+    }
+  }
+
   async function onSubmit(values: FormValues) {
+    let orderReference: string | null = null;
     try {
       if (!me.data && !values.guestEmail) {
         form.setError("guestEmail", {
@@ -99,13 +172,18 @@ export default function CheckoutPage() {
         guestEmail: me.data ? undefined : values.guestEmail,
         guestPhone: me.data ? undefined : values.guestPhone,
       });
-      const intent = await api.get<PaymentIntentDTO>(
+      orderReference = order.reference;
+      setPendingOrderReference(orderReference);
+      if (!handleOrderStatus(order, orderReference)) return;
+      const intent = await api.post<PaymentIntentDTO>(
         endpoints.storePayIntent(order.reference),
       );
-      const siteUrl = process.env.NEXT_PUBLIC_SITE_URL ?? window.location.origin;
-      const redirectUrl = `${siteUrl}/checkout/confirmacion?id=${order.reference}`;
-      window.location.href = buildWompiRedirectUrl(intent, redirectUrl);
+      redirectToWompi(intent, order.reference);
     } catch (e: unknown) {
+      if (orderReference) {
+        await handlePaymentError(e, orderReference);
+        return;
+      }
       if (e instanceof ApiError && (e.body as { code?: string })?.code === "OUT_OF_STOCK") {
         toast.error("Uno de los productos quedó sin stock. Revisa tu carrito.");
       } else {
@@ -128,7 +206,11 @@ export default function CheckoutPage() {
       <div className="flex flex-col lg:flex-row gap-10 items-start">
         {/* ── Form ── */}
         <form
-          onSubmit={form.handleSubmit(onSubmit)}
+          onSubmit={
+            pendingOrderReference
+              ? (event) => event.preventDefault()
+              : form.handleSubmit(onSubmit)
+          }
           className="flex-1 space-y-8"
         >
           {/* Section 1 — Identificación y entrega */}
@@ -253,14 +335,56 @@ export default function CheckoutPage() {
             )}
           </section>
 
-          <button
-            type="submit"
-            disabled={form.formState.isSubmitting}
-            aria-busy={form.formState.isSubmitting}
-            className="w-full h-12 rounded-full bg-primary text-primary-foreground font-body text-sm font-medium uppercase tracking-widest hover:opacity-90 transition-opacity disabled:opacity-50"
-          >
-            {form.formState.isSubmitting ? "Procesando…" : "Pagar con Wompi"}
-          </button>
+          {pendingOrderReference ? (
+            <section
+              role="alert"
+              aria-live="assertive"
+              className="rounded-xl bg-muted p-5 space-y-3"
+            >
+              <p className="text-sm font-body font-medium text-foreground">
+                {paymentRecovery === "expired" ? "Orden vencida" :
+                  paymentRecovery === "unavailable" ? "No encontramos tu pedido" :
+                  paymentRecovery === "updated" ? "El estado de tu pedido cambió" :
+                  paymentRecovery === "pending" ? "Tu pago está pendiente de confirmación." :
+                  "No pudimos consultar el estado actual del pago."}
+              </p>
+              {paymentRecovery === "expired" && (
+                <p className="text-sm font-body text-muted-foreground">
+                  La reserva de esta orden venció. No puedes reintentar el pago con esta referencia; revisa tu carrito para iniciar una nueva compra.
+                </p>
+              )}
+              {paymentRecovery === "unavailable" && (
+                <p className="text-sm font-body text-muted-foreground">No pudimos encontrar un pedido asociado a esta visita.</p>
+              )}
+              <p className="text-xs font-body text-muted-foreground">
+                Referencia de pedido: {pendingOrderReference}
+              </p>
+              {(paymentRecovery === "pending" || paymentRecovery === "unknown") && <button
+                type="button"
+                onClick={paymentRecovery === "pending" ? retryPayment : consultPayment}
+                disabled={isRetryingPayment || form.formState.isSubmitting}
+                aria-busy={isRetryingPayment || form.formState.isSubmitting}
+                className="w-full h-12 rounded-full bg-primary text-primary-foreground font-body text-sm font-medium uppercase tracking-widest hover:opacity-90 transition-opacity disabled:opacity-50"
+              >
+                {isRetryingPayment ? "Consultando…" : paymentRecovery === "pending" ? "Reintentar pago" : "Volver a consultar"}
+              </button>}
+              {(paymentRecovery === "expired" || paymentRecovery === "unavailable") && (
+                <div className="flex flex-col sm:flex-row gap-3">
+                  <Link href="/carrito" className="inline-flex min-h-12 px-6 items-center justify-center rounded-full bg-primary text-primary-foreground font-body text-sm font-medium hover:opacity-90 transition-opacity">Volver al carrito</Link>
+                  <Link href="/productos" className="inline-flex min-h-12 px-6 items-center justify-center rounded-full border border-border font-body text-sm font-medium hover:bg-muted transition-colors">Ver productos</Link>
+                </div>
+              )}
+            </section>
+          ) : (
+            <button
+              type="submit"
+              disabled={form.formState.isSubmitting}
+              aria-busy={form.formState.isSubmitting}
+              className="w-full h-12 rounded-full bg-primary text-primary-foreground font-body text-sm font-medium uppercase tracking-widest hover:opacity-90 transition-opacity disabled:opacity-50"
+            >
+              {form.formState.isSubmitting ? "Procesando…" : "Pagar con Wompi"}
+            </button>
+          )}
         </form>
 
         {/* ── Order summary ── */}

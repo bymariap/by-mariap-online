@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useMemo, useState } from "react";
+import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useLocation, useSearchParams } from "react-router-dom";
 import type { OrderListItemDTO, OrderStatus, PaymentStatus } from "@bymariap/types";
@@ -15,6 +15,8 @@ const pageSize = 20;
 const statusOptions: Array<{ value: OrderStatus | ""; label: string }> = [
   { value: "", label: "Todos los estados" },
   { value: "pending", label: "Esperando pago" },
+  { value: "payment_review", label: "Pago aprobado: revisar inventario" },
+  { value: "expired", label: "Vencido" },
   { value: "paid", label: "Pagado" },
   { value: "preparing", label: "En preparación" },
   { value: "shipped", label: "Enviado" },
@@ -28,6 +30,10 @@ const paymentLabels: Record<PaymentStatus, string> = {
   declined: "Pago rechazado",
   voided: "Pago anulado",
   error: "Error de pago",
+  expired: "Pago vencido",
+  cancelled: "Pago cancelado",
+  refund_pending: "Reembolso pendiente",
+  refunded: "Reembolsado",
 };
 
 const dateFormatter = new Intl.DateTimeFormat("es-CO", {
@@ -97,6 +103,10 @@ function errorMessage(error: unknown) {
 }
 
 function PaymentState({ item }: { item: OrderListItemDTO }) {
+  if (!item.payment) {
+    return <span className="text-sm text-muted-foreground">Pago no disponible</span>;
+  }
+
   return <span className="text-sm text-muted-foreground">{paymentLabels[item.payment.status]}</span>;
 }
 
@@ -209,14 +219,27 @@ export function OrdersPage() {
   const [draft, setDraft] = useState<FilterDraft>(() => draftFromSearchParams(searchParams));
   const [formError, setFormError] = useState<string | null>(null);
 
-  function updateUrl(nextFilters: FilterDraft, nextPage: number) {
-    setSearchParams(searchParamsFromFilters(nextFilters, nextPage));
+  // URL is the source of truth: remember the last query string this page wrote
+  // so only external changes (back, nav link) resync the draft.
+  const lastWrittenRef = useRef(searchParams.toString());
+
+  function updateUrl(nextFilters: FilterDraft, nextPage: number, options?: { replace?: boolean }) {
+    const next = searchParamsFromFilters(nextFilters, nextPage);
+    lastWrittenRef.current = next.toString();
+    setSearchParams(next, options);
   }
+
+  useEffect(() => {
+    if (searchParams.toString() === lastWrittenRef.current) return;
+    lastWrittenRef.current = searchParams.toString();
+    setDraft(committed);
+    setFormError(null);
+  }, [searchParams, committed]);
 
   useEffect(() => {
     if (draft.search.trim() === committed.search) return;
     const timeout = window.setTimeout(() => {
-      updateUrl({ ...committed, search: draft.search.trim() }, 1);
+      updateUrl({ ...committed, search: draft.search.trim() }, 1, { replace: true });
     }, 350);
     return () => window.clearTimeout(timeout);
   }, [committed, draft.search]);

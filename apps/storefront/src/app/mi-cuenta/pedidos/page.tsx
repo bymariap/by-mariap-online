@@ -5,7 +5,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useMe } from "@/lib/auth/hooks";
 import { api } from "@/lib/api/client";
 import { endpoints } from "@/lib/api/endpoints";
-import { OrderStatusPill } from "@/components/order-status-pill";
+import { OrderStatusPill, OrderPaymentStatus } from "@/components/order-status-pill";
 import { formatCop, formatDate } from "@/lib/format";
 import type { OrderDTO } from "@bymariap/types";
 
@@ -66,9 +66,12 @@ export default function OrdersPage() {
               </p>
             </div>
             <div className="flex items-center gap-3">
-              <OrderStatusPill status={o.status} />
+              <div className="space-y-1">
+                <OrderStatusPill status={o.status} />
+                <OrderPaymentStatus payment={o.payment} />
+              </div>
               <Link
-                href={`/checkout/confirmacion?id=${o.reference}`}
+                href={`/mi-cuenta/pedidos/${o.id}`}
                 className="text-xs font-body text-muted-foreground hover:text-foreground underline transition-colors"
               >
                 Ver detalle

@@ -75,4 +75,26 @@ describe("JwtAuthGuard", () => {
       true,
     );
   });
+
+  it("marks the request authExpired when a public route gets an invalid cookie", async () => {
+    reflector.getAllAndOverride.mockReturnValueOnce(true);
+    jwt.verifyAsync.mockRejectedValueOnce(new Error("jwt expired"));
+    const c = ctx({ access_token: "expired" });
+    await expect(guard.canActivate(c)).resolves.toBe(true);
+    const req = c.switchToHttp().getRequest();
+    expect(req.authExpired).toBe(true);
+    expect(req.user).toBeUndefined();
+  });
+
+  it("does not mark authExpired without a cookie or with a valid one", async () => {
+    reflector.getAllAndOverride.mockReturnValue(true);
+    const none = ctx({});
+    await guard.canActivate(none);
+    expect(none.switchToHttp().getRequest().authExpired).toBeUndefined();
+
+    jwt.verifyAsync.mockResolvedValueOnce({ sub: "u1", email: "a@b.c", role: "customer" });
+    const ok = ctx({ access_token: "tok" });
+    await guard.canActivate(ok);
+    expect(ok.switchToHttp().getRequest().authExpired).toBeUndefined();
+  });
 });
