@@ -6,7 +6,7 @@
 
 **Ámbito:** API NestJS, PostgreSQL/Prisma, administrador Vite y storefront Next.js
 
-**Relación:** Addendum autoritativo de `docs/specs/2026-05-14-rearquitectura-nest-design.md` y ampliación de `docs/superpowers/specs/2026-08-22-admin-orders-module-design.md`.
+**Relación:** Addendum autoritativo de `docs/specs/2026-05-14-architecture-design.md` y ampliación de `docs/superpowers/specs/2026-08-22-admin-orders-module-design.md`.
 
 ## 1. Objetivo
 

@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Bootstrap the new NestJS monorepo with Prisma schema, working JWT auth (login/refresh/logout), and a permission-based RBAC layer ready for the rest of the modules to plug into.
+**Goal:** Bootstrap the NestJS monorepo with Prisma schema, working JWT auth (login/refresh/logout), and a permission-based RBAC layer ready for the rest of the modules to plug into.
 
 **Architecture:** Turborepo + pnpm workspaces. `apps/api` is a NestJS app. Prisma owns the full schema from day 1 (frozen design from the spec). Auth uses JWT in httpOnly cookies; refresh tokens persisted hashed for revocation. RBAC encodes `recurso:accion[:scope]` strings in the JWT; guards check membership; service-level scope filtering is applied manually in each later module (this plan only ships the guards + decorators).
 
@@ -15,7 +15,7 @@
 ## File Structure
 
 ```
-nuevo-repo/
+bymariap/
 ├── package.json                          # root, workspaces + scripts
 ├── pnpm-workspace.yaml
 ├── turbo.json
@@ -2315,9 +2315,9 @@ git commit -m "test(api): auth e2e smoke (login, /me, admin users, refresh)"
 - [ ] **Step 1: Write `README.md`**
 
 ```markdown
-# bymariap (rearquitectura NestJS)
+# bymariap
 
-Greenfield monorepo. Phase 1 ships the API foundation: auth, RBAC, users.
+Monorepo. Phase 1 ships the API foundation: auth, RBAC, users.
 
 ## Setup
 

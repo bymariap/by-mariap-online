@@ -1,4 +1,4 @@
-# Rearquitectura: migración de MedusaJS V2 a NestJS
+# Diseño de arquitectura: plataforma By MariaP
 
 **Fecha:** 2026-05-14
 **Autor:** Theodoro Dikuyama
@@ -8,17 +8,16 @@
 
 ## 1. Contexto y motivación
 
-El proyecto actual (`bymariap-online`) usa MedusaJS V2 como backend. Tras 1-2 meses de desarrollo, el dev (solo, full-stack senior, con dominio fuerte en Express/React y menor dominio en Next/Medusa) identifica:
+By MariaP necesita una plataforma propia para vender productos y agendar servicios con especialistas en el mercado colombiano. El desarrollo y la operación están a cargo de un solo dev full-stack (dominio fuerte en Express/React), por lo que el diseño prioriza:
 
-- Curva de aprendizaje alta de Medusa para features que no son ecommerce puro.
-- Patrones poco intuitivos para auth + roles (separación `auth_identity` / `customer` / `user`).
-- Módulos custom (`appointment`, `client-record`, `analytics`) forzados dentro del DSL de Medusa sin beneficio real.
-- Riesgo de obsolescencia / breaking changes (V1 → V2 ya rompió mucho).
-- Operación solo: cualquier framework con magia oculta multiplica el costo de mantenimiento.
+- Un modelo de auth + roles simple y uniforme para staff y clientes.
+- Módulos de dominio propios (`appointments`, `client-record`, `analytics`) junto al comercio, sin forzarlos en un framework de ecommerce.
+- Patrones estándar y explícitos: cualquier framework con magia oculta multiplica el costo de mantenimiento.
+- Control directo de los datos personales (Habeas Data).
 
-Tras evaluación, la lista de features ecommerce realmente necesarias en MVP es corta (sin variantes, sin cupones, sin impuestos discriminados, sin devoluciones formales y sin DIAN). El diseño original no incluía bloqueo de stock; esa decisión fue reemplazada por la reserva al crear la orden definida en el addendum de pagos e inventario de 2026-09-01. El valor que Medusa aporta se redujo al punto que reescribir es más barato que mantener el híbrido o seguir luchando con la curva.
+La lista de features ecommerce necesarias en el MVP es corta (sin variantes, sin cupones, sin impuestos discriminados, sin devoluciones formales y sin DIAN). El diseño original no incluía bloqueo de stock; esa decisión fue reemplazada por la reserva al crear la orden definida en el addendum de pagos e inventario de 2026-09-01.
 
-**Decisión:** rearquitectura completa a NestJS como Greenfield en un **repositorio nuevo**. El repo actual queda archivado como referencia visual/de UX para el nuevo admin.
+**Decisión:** backend propio en NestJS + Prisma, con admin y storefront como apps separadas dentro de un monorepo.
 
 ## 2. Stack técnico
 
@@ -30,17 +29,17 @@ Tras evaluación, la lista de features ecommerce realmente necesarias en MVP es 
 | Admin frontend | **Vite + React + React Router** | Panel interno detrás de login, sin SEO. Dev tiene dominio fuerte en React puro. |
 | Storefront | **Next.js 15 (App Router)** | Requiere SEO para páginas de producto. SSR/ISR pagan bien aquí. |
 | Data fetching | **TanStack Query** | Estándar en ambos frontends. |
-| UI | **Tailwind + shadcn/ui** | Continuidad con stack actual. |
+| UI | **Tailwind + shadcn/ui** | Componentes accesibles y personalizables sin dependencia de un kit cerrado. |
 | Auth | **JWT en cookie httpOnly** | Sin proveedor externo (control de datos por Habeas Data). |
 | Pagos | **Wompi** | PSE, tarjeta, Nequi, Bancolombia. No negociable (mercado colombiano). |
 | Hosting backend | **Railway** | api + Postgres. |
 | Hosting frontends | **Vercel** | admin + storefront. |
-| Monorepo | **Turborepo** | Continuidad. |
+| Monorepo | **Turborepo** | Orquestación y caché de tareas entre apps y paquetes compartidos. |
 
-## 3. Estructura del monorepo (nuevo repo)
+## 3. Estructura del monorepo
 
 ```
-nuevo-repo/
+bymariap/
 ├── apps/
 │   ├── api/                      ← NestJS
 │   │   ├── src/
@@ -281,7 +280,7 @@ async findAll(user: AuthUser) {
 
 ## 10. Seed de datos iniciales
 
-Script `prisma/seed.ts` (no migración del repo viejo, arranca limpio):
+Script `prisma/seed.ts`:
 
 - Roles base: `admin`, `finance`, `specialist`, `customer`.
 - Permisos base (lista de sección 5).
@@ -298,9 +297,9 @@ Estimación gruesa para dev solo full-time. Con interrupciones puede tomar 12-14
 | Semana | Hito |
 |---|---|
 | 1 | Setup `apps/api` (Nest), Prisma + schema completo, `auth` + `rbac` + seed + tests unitarios. |
-| 2-3 | `users` + `specialists`, `products` + `categories`, endpoints admin. Migración inicial de admin a Vite (auth + listado productos). |
+| 2-3 | `users` + `specialists`, `products` + `categories`, endpoints admin. Admin inicial en Vite (auth + listado productos). |
 | 4 | `cart` + `orders` + máquina de estados. `payments` (Wompi webhook + integration test). |
-| 5-6 | Storefront (Next.js) nuevo: catálogo, carrito, checkout, confirmación de orden. Conectado a nuevo backend. |
+| 5-6 | Storefront (Next.js): catálogo, carrito, checkout, confirmación de orden, conectado al backend. |
 | 7-8 | `services` + `availability` (con integration test de slots) + `appointments`. UI admin para gestionar agenda. Storefront para reservar cita. |
 | 9 | `client-record` + encriptación + consentimientos + audit log. UI admin para fichas. `notifications` con WhatsApp asistido. Cron de recordatorios. |
 | 10 | `analytics` (dashboards básicos). QA manual. Deploy a Railway + Vercel. Documentación de política Habeas Data. |
@@ -321,7 +320,6 @@ Estimación gruesa para dev solo full-time. Con interrupciones puede tomar 12-14
 - Multi-tienda / multi-región
 - E2E tests con Playwright
 - Sentry / observability avanzada
-- Migración de datos del repo viejo (Medusa) — arranca limpio
 
 Estos NO se diseñan ahora. Si alguno entra al alcance en el futuro, se diseña aparte.
 
@@ -329,7 +327,6 @@ Estos NO se diseñan ahora. Si alguno entra al alcance en el futuro, se diseña 
 
 | Riesgo | Mitigación |
 |---|---|
-| Tiempo de migración (10-14 semanas sin features nuevas) | Repo viejo queda usable como demo si stakeholders lo necesitan. |
 | Verificación Cloud API WhatsApp toma 1-2 semanas | MVP arranca con botón asistido (no bloquea lanzamiento). |
 | Race conditions en agendamiento de slots | Constraint único `(specialist_id, scheduled_at)` en DB + manejo de `409 Conflict`. |
 | Encriptación mal implementada en `client-record` | Tests unitarios obligatorios sobre el helper de cripto antes de tocar otros módulos. Llave rotable. |
